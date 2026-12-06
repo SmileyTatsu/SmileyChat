@@ -4,6 +4,7 @@ import { defaultCharacter } from "./defaults";
 import {
     characterToSummary,
     getCharacterDialogueColor,
+    normalizeCharacterSummaryCollection,
     normalizeTavernCardData,
     setCharacterDialogueColor,
 } from "./normalize";
@@ -19,6 +20,19 @@ describe("character search summaries", () => {
             expect(JSON.parse(JSON.stringify(summary)).tags).toEqual(tags);
             expect(summary.tags).not.toBe(tags);
         }
+    });
+});
+
+describe("character summary tags", () => {
+    test("keeps normalized tags when a summary collection is loaded", () => {
+        const collection = normalizeCharacterSummaryCollection({
+            characters: [
+                { id: "a", name: "A", tags: [" MHA ", "mha", "Hero", 4] },
+                { id: "b", name: "B" },
+            ],
+        });
+        expect(collection.characters[0].tags).toEqual(["MHA", "Hero"]);
+        expect(collection.characters[1].tags).toBeUndefined();
     });
 });
 

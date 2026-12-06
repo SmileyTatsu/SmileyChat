@@ -116,6 +116,8 @@ function normalizeCharacterSummary(value: unknown): CharacterSummary | undefined
     const avatar = normalizeImageAvatar(value.avatar);
     const importedFrom = normalizeImportedFrom(value.importedFrom);
     const isFavorite = value.isFavorite === true;
+    // Search reads tags from summaries, so they must survive a reload.
+    const tags = normalizeTagList(asStringArray(value.tags));
 
     if (!id || !name) {
         return undefined;
@@ -125,6 +127,7 @@ function normalizeCharacterSummary(value: unknown): CharacterSummary | undefined
         id,
         name,
         tagline: asString(value.tagline),
+        ...(tags.length ? { tags } : {}),
         ...(avatar ? { avatar } : {}),
         ...(importedFrom ? { importedFrom } : {}),
         ...(isFavorite ? { isFavorite } : {}),
