@@ -8,15 +8,18 @@ import {
     loadPluginManifests,
     loadPluginProfiles,
     loadPluginRegistry,
+    missingPluginRequirements,
     savePluginEnabled,
     savePluginProfilesState,
     uninstallPlugin,
+    unmetPluginRequirements,
     updatePlugin,
     type PluginRegistryEntry,
     type PluginProfilesPayload,
 } from "#frontend/lib/api/client";
 import { messageFromError } from "#frontend/lib/common/errors";
 import { applyProfileToPlugins } from "#frontend/lib/plugins/activation";
+import { resolveRequirements } from "#frontend/lib/plugins/capabilities";
 import {
     BUILT_IN_PROFILES,
     buildAppliedEnabledMap,
@@ -59,6 +62,14 @@ import {
     type RequestState,
     uniqueProfileId,
 } from "./plugin-settings-helpers";
+import {
+    capabilityReference,
+    cascadeDisabledNote,
+    pluginNamesText,
+    requirementNameResolver,
+    requirementsNeeded,
+    unmetRequirementMessage,
+} from "./plugin-requirements";
 
 export function usePluginSettings() {
     const [plugins, setPlugins] = useState<PluginManifest[]>([]);
@@ -378,6 +389,86 @@ export function usePluginSettings() {
         }
     }
 
+    /**
+     * Saves one enable/disable and applies everything it implies: runtime
+     * activation, the plugins the server cascaded off, a manifest re-read, and
+     * the profile override. Throws so the caller decides what the user sees.
+     */
+    async function performPluginEnabledChange(
+        plugin: PluginManifest,
+        nextEnabled: boolean,
+    ) {
+        const response = await savePluginEnabled(plugin.id, nextEnabled);
+        const cascadeDisabled = response.cascadeDisabled ?? [];
+
+        setPlugins(mergeCoreAndUserPluginManifests(response.plugins ?? []));
+        setPluginEnabledState(plugin.id, nextEnabled);
+
+        if (plugin.source === "core") {
+            if (nextEnabled) {
+                await loadCoreRuntimePlugin(plugin.id);
+            } else {
+                deactivatePlugin(plugin.id);
+            }
+        } else if (nextEnabled) {
+            const nextPlugin =
+                response.plugins?.find((item) => item.id === plugin.id) ??
+                response.plugin;
+            if (nextPlugin) {
+                await loadRuntimePlugin(nextPlugin);
+            }
+        } else {
+            deactivatePlugin(plugin.id);
+        }
+
+        // A provider that went off takes its dependents with it; the server
+        // returns the ids because it is the one that decides.
+        for (const id of cascadeDisabled) {
+            setPluginEnabledState(id, false);
+            deactivatePlugin(id);
+        }
+
+        await refreshPluginManifests();
+        await recordProfileToggle(plugin.id, nextEnabled);
+
+        return cascadeDisabled;
+    }
+
+    async function recordProfileToggle(pluginId: string, nextEnabled: boolean) {
+        if (!profilesPayload || !activeProfile) {
+            return;
+        }
+
+        const profileDefaults = buildAppliedEnabledMap(activeProfile, plugins);
+        const currentOverrides =
+            profilesPayload.customEnabledByProfile[activeProfile.id] ?? {};
+        const nextOverrides = { ...currentOverrides };
+
+        if (nextEnabled === profileDefaults[pluginId]) {
+            delete nextOverrides[pluginId];
+        } else {
+            nextOverrides[pluginId] = nextEnabled;
+        }
+
+        const customEnabledByProfile = {
+            ...profilesPayload.customEnabledByProfile,
+        };
+        if (Object.keys(nextOverrides).length > 0) {
+            customEnabledByProfile[activeProfile.id] = nextOverrides;
+        } else {
+            delete customEnabledByProfile[activeProfile.id];
+        }
+
+        const saved = await savePluginProfilesState({
+            version: 1,
+            activeProfileId: profilesPayload.activeProfileId,
+            lastApplied: profilesPayload.lastApplied,
+            customEnabledByProfile,
+            userProfiles: profilesPayload.userProfiles,
+        });
+        setProfilesStateFromSave(saved.state);
+    }
+
     async function togglePlugin(plugin: PluginManifest) {
         if (operationInFlightRef.current) {
             return;
@@ -393,62 +484,13 @@ export function usePluginSettings() {
         setRequestState("loading");
 
         try {
-            const response = await savePluginEnabled(plugin.id, nextEnabled);
-            setPlugins(mergeCoreAndUserPluginManifests(response.plugins ?? []));
-            setPluginEnabledState(plugin.id, nextEnabled);
-
-            if (plugin.source === "core") {
-                if (nextEnabled) {
-                    await loadCoreRuntimePlugin(plugin.id);
-                } else {
-                    deactivatePlugin(plugin.id);
-                }
-            } else if (nextEnabled) {
-                const nextPlugin =
-                    response.plugins?.find((item) => item.id === plugin.id) ??
-                    response.plugin;
-                if (nextPlugin) {
-                    await loadRuntimePlugin(nextPlugin);
-                }
-            } else {
-                deactivatePlugin(plugin.id);
-            }
-
-            await refreshPluginManifests();
-
-            if (profilesPayload && activeProfile) {
-                const profileDefaults = buildAppliedEnabledMap(activeProfile, plugins);
-                const currentOverrides =
-                    profilesPayload.customEnabledByProfile[activeProfile.id] ?? {};
-                const nextOverrides = { ...currentOverrides };
-
-                if (nextEnabled === profileDefaults[plugin.id]) {
-                    delete nextOverrides[plugin.id];
-                } else {
-                    nextOverrides[plugin.id] = nextEnabled;
-                }
-
-                const customEnabledByProfile = {
-                    ...profilesPayload.customEnabledByProfile,
-                };
-                if (Object.keys(nextOverrides).length > 0) {
-                    customEnabledByProfile[activeProfile.id] = nextOverrides;
-                } else {
-                    delete customEnabledByProfile[activeProfile.id];
-                }
-
-                const saved = await savePluginProfilesState({
-                    version: 1,
-                    activeProfileId: profilesPayload.activeProfileId,
-                    lastApplied: profilesPayload.lastApplied,
-                    customEnabledByProfile,
-                    userProfiles: profilesPayload.userProfiles,
-                });
-                setProfilesStateFromSave(saved.state);
-            }
+            const cascadeDisabled = await performPluginEnabledChange(plugin, nextEnabled);
+            const cascadeNames = cascadeDisabled.map(nameOfPlugin);
 
             setStatusMessage(
-                `${plugin.name} ${nextEnabled ? "enabled" : "disabled"}.${
+                `${plugin.name} ${nextEnabled ? "enabled" : "disabled"}.${cascadeDisabledNote(
+                    cascadeNames,
+                )}${
                     enablingUnverified
                         ? " This plugin is unverified; keep it enabled only if you completely trust the author."
                         : ""
@@ -456,11 +498,160 @@ export function usePluginSettings() {
             );
             setRequestState("success");
         } catch (error) {
-            setStatusMessage(messageFromError(error, "Could not update plugin."));
+            // The card disables this control when a requirement is unmet, so a
+            // 409 here means the state moved under it. Show the server's own
+            // account and re-read the list so the card agrees.
+            const unmet = unmetPluginRequirements(error);
+
+            if (unmet) {
+                setStatusMessage(
+                    `${plugin.name} could not be enabled. ${unmetRequirementMessage(unmet)}`,
+                );
+                await refreshPluginManifests();
+            } else {
+                setStatusMessage(messageFromError(error, "Could not update plugin."));
+            }
+
             setRequestState("error");
         } finally {
             operationInFlightRef.current = false;
         }
+    }
+
+    /**
+     * "Enable X too": turns each provider on through the same path as its own
+     * toggle — including loading it into the runtime — then enables this plugin.
+     * The server still gates every step, so its errors surface unchanged.
+     */
+    async function enablePluginWithProviders(
+        plugin: PluginManifest,
+        providerIds: readonly string[],
+    ) {
+        if (operationInFlightRef.current) {
+            return;
+        }
+
+        operationInFlightRef.current = true;
+        setRequestState("loading");
+
+        try {
+            const enabledNames: string[] = [];
+
+            for (const providerId of providerIds) {
+                const provider = plugins.find((item) => item.id === providerId);
+
+                if (!provider || provider.enabled !== false) {
+                    continue;
+                }
+
+                await performPluginEnabledChange(provider, true);
+                enabledNames.push(provider.name);
+            }
+
+            await performPluginEnabledChange(plugin, true);
+
+            setStatusMessage(
+                `${plugin.name} enabled.${
+                    enabledNames.length > 0
+                        ? ` ${pluginNamesText(enabledNames)} ${
+                              enabledNames.length === 1 ? "was" : "were"
+                          } enabled first.`
+                        : ""
+                }`,
+            );
+            setRequestState("success");
+        } catch (error) {
+            const unmet = unmetPluginRequirements(error);
+
+            if (unmet) {
+                setStatusMessage(
+                    `${plugin.name} could not be enabled. ${unmetRequirementMessage(unmet)}`,
+                );
+                await refreshPluginManifests();
+            } else {
+                setStatusMessage(
+                    messageFromError(error, "Could not enable the required plugins."),
+                );
+            }
+
+            setRequestState("error");
+        } finally {
+            operationInFlightRef.current = false;
+        }
+    }
+
+    function nameOfPlugin(pluginId: string) {
+        return requirementNameResolver(plugins, registryPlugins)(pluginId);
+    }
+
+    /** " Also installed X and enabled Y." from an install/update response. */
+    function installedRequirementsNote(result: {
+        installedRequirements?: string[];
+        enabledRequirements?: string[];
+    }) {
+        const parts: string[] = [];
+        const installed = (result.installedRequirements ?? []).map(nameOfPlugin);
+        const enabled = (result.enabledRequirements ?? []).map(nameOfPlugin);
+
+        if (installed.length > 0) {
+            parts.push(`installed ${pluginNamesText(installed)}`);
+        }
+
+        if (enabled.length > 0) {
+            parts.push(`enabled ${pluginNamesText(enabled)}`);
+        }
+
+        return parts.length > 0 ? ` Also ${parts.join(" and ")} for it.` : "";
+    }
+
+    /**
+     * A 409 `requirements-missing` is the server's list of what an install has
+     * to bring along; say it instead of showing the generic request failure.
+     */
+    function installRequirementErrorMessage(error: unknown, fallback: string) {
+        const missing = missingPluginRequirements(error);
+
+        if (!missing) {
+            return messageFromError(error, fallback);
+        }
+
+        const sentences: string[] = [];
+        const providers = [
+            ...missing.install.map(nameOfPlugin),
+            ...missing.enable.map(nameOfPlugin),
+        ];
+
+        if (providers.length === 0) {
+            // Nothing actionable to name (for example a Store entry whose
+            // providers are only known to the server): the server's sentence
+            // is the honest one.
+            return messageFromError(error, fallback);
+        }
+
+        sentences.push(`Install or enable ${pluginNamesText(providers)} first.`);
+
+        if (missing.unresolved.length > 0) {
+            sentences.push(
+                `No available plugin provides ${missing.unresolved
+                    .map((item) => capabilityReference(item.capability, item.version))
+                    .join(", ")}.`,
+            );
+        }
+
+        return `${fallback.replace(/\.$/, "")}. ${sentences.join(" ")}`.trim();
+    }
+
+    /**
+     * What an install or update of this plugin still needs. Computed from the
+     * same rules the server applies, so the UI and the request agree on
+     * whether `withRequirements` has to be sent.
+     */
+    function requirementResolutionFor(entry: {
+        id: string;
+        provides?: PluginManifest["provides"];
+        requires?: PluginManifest["requires"];
+    }) {
+        return resolveRequirements(entry, plugins, registryPlugins);
     }
 
     async function installStorePlugin(plugin: PluginRegistryEntry) {
@@ -473,11 +664,22 @@ export function usePluginSettings() {
         setInstallingPluginId(plugin.id);
 
         try {
-            await installAndApplyEnabled(plugin.id, true, () => installPlugin(plugin.id));
-            setStatusMessage(`${plugin.name} installed and enabled.`);
+            const resolution = requirementResolutionFor(plugin);
+            const installedPlugin = await installAndApplyEnabled(plugin.id, true, () =>
+                installPlugin(plugin.id, {
+                    withRequirements: requirementsNeeded(resolution),
+                }),
+            );
+            setStatusMessage(
+                `${plugin.name} installed and enabled.${installedRequirementsNote(
+                    installedPlugin,
+                )}`,
+            );
             setRequestState("success");
         } catch (error) {
-            setStatusMessage(messageFromError(error, "Could not install extension."));
+            setStatusMessage(
+                installRequirementErrorMessage(error, "Could not install extension."),
+            );
             setRequestState("error");
         } finally {
             setInstallingPluginId("");
@@ -502,6 +704,7 @@ export function usePluginSettings() {
 
         try {
             const shouldRemainEnabled = installedPlugin.enabled !== false;
+            const resolution = requirementResolutionFor(plugin);
             const updatedPlugin = await installAndApplyEnabled(
                 plugin.id,
                 shouldRemainEnabled,
@@ -509,16 +712,21 @@ export function usePluginSettings() {
                 // The managed update endpoint preserves the installed source, which is
                 // correct for Local Plugins but wrong for replacing a manual artifact
                 // with the verified Store entry of the same ID.
-                () => installPlugin(plugin.id),
+                () =>
+                    installPlugin(plugin.id, {
+                        withRequirements: requirementsNeeded(resolution),
+                    }),
             );
             setStatusMessage(
                 `${updatedPlugin.name} updated from the Extension Store${
                     shouldRemainEnabled ? " and enabled" : ""
-                }.`,
+                }.${installedRequirementsNote(updatedPlugin)}`,
             );
             setRequestState("success");
         } catch (error) {
-            setStatusMessage(messageFromError(error, "Could not update extension."));
+            setStatusMessage(
+                installRequirementErrorMessage(error, "Could not update extension."),
+            );
             setRequestState("error");
         } finally {
             setUpdatingPluginId("");
@@ -574,19 +782,28 @@ export function usePluginSettings() {
 
         try {
             const shouldRemainEnabled = plugin.enabled !== false;
+            // The new version may add a hard requirement; the managed update is
+            // the only place that can satisfy it for this plugin.
+            const registryEntry = registryPlugins.find((item) => item.id === plugin.id);
+            const resolution = requirementResolutionFor(registryEntry ?? plugin);
             const updatedPlugin = await installAndApplyEnabled(
                 plugin.id,
                 shouldRemainEnabled,
-                () => updatePlugin(plugin.id),
+                () =>
+                    updatePlugin(plugin.id, {
+                        withRequirements: requirementsNeeded(resolution),
+                    }),
             );
             setStatusMessage(
                 `${updatedPlugin.name} updated${
                     shouldRemainEnabled ? " and enabled" : ""
-                }.`,
+                }.${installedRequirementsNote(updatedPlugin)}`,
             );
             setRequestState("success");
         } catch (error) {
-            setStatusMessage(messageFromError(error, "Could not update plugin."));
+            setStatusMessage(
+                installRequirementErrorMessage(error, "Could not update plugin."),
+            );
             setRequestState("error");
         } finally {
             setUpdatingPluginId("");
@@ -608,13 +825,25 @@ export function usePluginSettings() {
 
         try {
             const response = await uninstallPlugin(plugin.id, options);
+            const cascadeDisabled = response.cascadeDisabled ?? [];
+
             deactivatePlugin(plugin.id);
             setPlugins(mergeCoreAndUserPluginManifests(response.plugins ?? []));
             setOpenPluginId((current) => (current === plugin.id ? "" : current));
+
+            // Dependents the server switched off lose their runtime too, exactly
+            // like a disable through their own toggle.
+            for (const id of cascadeDisabled) {
+                setPluginEnabledState(id, false);
+                deactivatePlugin(id);
+            }
+
             await prunePluginProfileState(plugin.id);
-            const message = options.deleteData
-                ? `${plugin.name} uninstalled and its saved data was deleted.`
-                : `${plugin.name} uninstalled. Its saved data was kept for a future reinstall.`;
+            const message = `${
+                options.deleteData
+                    ? `${plugin.name} uninstalled and its saved data was deleted.`
+                    : `${plugin.name} uninstalled. Its saved data was kept for a future reinstall.`
+            }${cascadeDisabledNote(cascadeDisabled.map(nameOfPlugin))}`;
             setStatusMessage(message);
             setRequestState("success");
             return { ok: true, message };
@@ -689,6 +918,8 @@ export function usePluginSettings() {
             ok: true;
             plugin: PluginManifest;
             plugins: PluginManifest[];
+            installedRequirements?: string[];
+            enabledRequirements?: string[];
         }>,
     ) {
         const installResponse = await installRequest();
@@ -718,7 +949,12 @@ export function usePluginSettings() {
         // predate that, so re-read them once the activation settled.
         await refreshPluginManifests();
 
-        return { ...installedPlugin, enabled };
+        return {
+            ...installedPlugin,
+            enabled,
+            installedRequirements: installResponse.installedRequirements,
+            enabledRequirements: installResponse.enabledRequirements,
+        };
     }
 
     function loadedState(plugin: PluginManifest) {
@@ -1016,6 +1252,7 @@ export function usePluginSettings() {
         grantSavingPluginId,
         grantedByPlugin,
         togglePlugin,
+        enablePluginWithProviders,
         togglePluginGrant,
         uninstallManagedPlugin,
         uninstallingPluginId,

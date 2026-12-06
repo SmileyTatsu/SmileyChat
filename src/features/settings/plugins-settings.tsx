@@ -14,6 +14,10 @@ import {
 
 import { ConfirmDialog } from "#frontend/components/ui/confirm-dialog";
 import type { PluginRegistryEntry } from "#frontend/lib/api/client";
+import {
+    cascadeDisableSet,
+    resolveRequirements,
+} from "#frontend/lib/plugins/capabilities";
 
 import {
     PLUGIN_CATEGORIES,
@@ -31,6 +35,11 @@ import { PluginCard } from "./plugins/plugin-card";
 import { PluginIcon } from "./plugins/plugin-icon";
 import { PluginPermissionList } from "./plugins/plugin-permission-list";
 import { findNewPluginPermissions } from "./plugins/plugin-permissions";
+import {
+    dependentsText,
+    requirementNameResolver,
+    summarizePluginRequirements,
+} from "./plugins/plugin-requirements";
 import { ProfileBar } from "./plugins/profile-bar";
 import { CATEGORY_ICONS, storeEntryState } from "./plugins/plugin-settings-helpers";
 import { StorePluginCard } from "./plugins/store-plugin-card";
@@ -52,6 +61,7 @@ export function PluginsSettings({ pluginSnapshot }: PluginsSettingsProps) {
         createNewProfile,
         deleteActiveProfile,
         duplicateActiveProfile,
+        enablePluginWithProviders,
         filteredPlugins,
         filteredRegistryPlugins,
         grantSavingPluginId,
@@ -159,11 +169,62 @@ export function PluginsSettings({ pluginSnapshot }: PluginsSettingsProps) {
     const installedStorePlugin = selectedStorePlugin
         ? plugins.find((plugin) => plugin.id === selectedStorePlugin.id)
         : undefined;
+    const resolveRequirementName = useMemo(
+        () => requirementNameResolver(plugins, registryPlugins),
+        [plugins, registryPlugins],
+    );
+    // What the selected local plugin provides, and what it needs from the rest
+    // of the install. One helper drives both cards so their wording matches.
+    const localRequirements = useMemo(
+        () =>
+            selectedLocalPlugin
+                ? summarizePluginRequirements(
+                      selectedLocalPlugin,
+                      plugins,
+                      registryPlugins,
+                      resolveRequirementName,
+                  )
+                : undefined,
+        [selectedLocalPlugin, plugins, registryPlugins, resolveRequirementName],
+    );
+    const storeRequirements = useMemo(
+        () =>
+            selectedStorePlugin
+                ? summarizePluginRequirements(
+                      selectedStorePlugin,
+                      plugins,
+                      registryPlugins,
+                      resolveRequirementName,
+                  )
+                : undefined,
+        [selectedStorePlugin, plugins, registryPlugins, resolveRequirementName],
+    );
+    const storeResolution = useMemo(
+        () =>
+            selectedStorePlugin
+                ? resolveRequirements(selectedStorePlugin, plugins, registryPlugins)
+                : undefined,
+        [selectedStorePlugin, plugins, registryPlugins],
+    );
     const [uninstallTarget, setUninstallTarget] = useState<PluginManifest | null>(null);
     const [deletePluginData, setDeletePluginData] = useState(false);
     const isUninstallingTarget = Boolean(
         uninstallTarget && uninstallingPluginId === uninstallTarget.id,
     );
+    // Enabling a plugin whose provider is off is a one-click repair. Disabling
+    // or removing a plugin others depend on is not, so it asks first.
+    const [disableTarget, setDisableTarget] = useState<{
+        plugin: PluginManifest;
+        dependents: PluginManifest[];
+    } | null>(null);
+
+    function dependentsOf(pluginId: string) {
+        return cascadeDisableSet(pluginId, plugins)
+            .map((id) => plugins.find((plugin) => plugin.id === id))
+            .filter((plugin): plugin is PluginManifest => Boolean(plugin));
+    }
+
+    const uninstallDependents = uninstallTarget ? dependentsOf(uninstallTarget.id) : [];
 
     // Local "Update" re-resolves the registry artifact like the Store does, so
     // it must ask for consent whenever the new version adds permissions.
@@ -190,6 +251,21 @@ export function PluginsSettings({ pluginSnapshot }: PluginsSettingsProps) {
     function requestUninstall(plugin: PluginManifest) {
         setDeletePluginData(false);
         setUninstallTarget(plugin);
+    }
+
+    function requestToggle(plugin: PluginManifest) {
+        // Turning something off is safe to do in one click unless other plugins
+        // depend on it; the server would switch those off too.
+        if (plugin.enabled !== false) {
+            const dependents = dependentsOf(plugin.id);
+
+            if (dependents.length > 0) {
+                setDisableTarget({ plugin, dependents });
+                return;
+            }
+        }
+
+        void togglePlugin(plugin);
     }
 
     async function confirmUninstall() {
@@ -481,7 +557,14 @@ export function PluginsSettings({ pluginSnapshot }: PluginsSettingsProps) {
                                 isUninstalling={
                                     uninstallingPluginId === selectedLocalPlugin.id
                                 }
-                                onToggle={() => void togglePlugin(selectedLocalPlugin)}
+                                requirements={localRequirements}
+                                onToggle={() => requestToggle(selectedLocalPlugin)}
+                                onEnableWithProviders={(providerIds) =>
+                                    void enablePluginWithProviders(
+                                        selectedLocalPlugin,
+                                        providerIds,
+                                    )
+                                }
                                 grantedPermissions={
                                     grantedByPlugin[selectedLocalPlugin.id] ?? []
                                 }
@@ -573,6 +656,8 @@ export function PluginsSettings({ pluginSnapshot }: PluginsSettingsProps) {
                                         uninstallingPluginId === selectedStorePlugin.id
                                     }
                                     isBlocked={requestState === "loading"}
+                                    requirements={storeRequirements}
+                                    resolution={storeResolution}
                                     onInstall={() =>
                                         installStorePlugin(selectedStorePlugin)
                                     }
@@ -710,19 +795,71 @@ export function PluginsSettings({ pluginSnapshot }: PluginsSettingsProps) {
                         }
                     }}
                     body={
-                        <label className="checkbox-field">
-                            <input
-                                type="checkbox"
-                                checked={deletePluginData}
-                                disabled={isUninstallingTarget}
-                                onChange={(event) =>
-                                    setDeletePluginData(
-                                        (event.currentTarget as HTMLInputElement).checked,
-                                    )
-                                }
-                            />
-                            <span>Also delete this plugin's saved data</span>
-                        </label>
+                        <>
+                            {uninstallDependents.length > 0 && (
+                                <div className="plugin-dependents" role="note">
+                                    <p>
+                                        {dependentsText(
+                                            uninstallDependents.map(
+                                                (plugin) => plugin.name,
+                                            ),
+                                        )}
+                                    </p>
+                                    <ul>
+                                        {uninstallDependents.map((plugin) => (
+                                            <li key={plugin.id}>{plugin.name}</li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            )}
+                            <label className="checkbox-field">
+                                <input
+                                    type="checkbox"
+                                    checked={deletePluginData}
+                                    disabled={isUninstallingTarget}
+                                    onChange={(event) =>
+                                        setDeletePluginData(
+                                            (event.currentTarget as HTMLInputElement)
+                                                .checked,
+                                        )
+                                    }
+                                />
+                                <span>Also delete this plugin's saved data</span>
+                            </label>
+                        </>
+                    }
+                />
+            )}
+
+            {disableTarget && (
+                <ConfirmDialog
+                    title={`Disable ${disableTarget.plugin.name}?`}
+                    icon={<AlertTriangle size={19} aria-hidden="true" />}
+                    confirmLabel="Disable"
+                    isBusy={requestState === "loading"}
+                    confirmDisabled={requestState === "loading"}
+                    onConfirm={async () => {
+                        const target = disableTarget;
+                        setDisableTarget(null);
+
+                        if (target) {
+                            await togglePlugin(target.plugin);
+                        }
+                    }}
+                    onClose={() => setDisableTarget(null)}
+                    body={
+                        <div className="plugin-dependents" role="note">
+                            <p>
+                                {dependentsText(
+                                    disableTarget.dependents.map((plugin) => plugin.name),
+                                )}
+                            </p>
+                            <ul>
+                                {disableTarget.dependents.map((plugin) => (
+                                    <li key={plugin.id}>{plugin.name}</li>
+                                ))}
+                            </ul>
+                        </div>
                     }
                 />
             )}

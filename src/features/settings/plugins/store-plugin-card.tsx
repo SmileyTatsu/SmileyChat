@@ -11,6 +11,7 @@ import {
 
 import { ConfirmDialog } from "#frontend/components/ui/confirm-dialog";
 import type { PluginRegistryEntry } from "#frontend/lib/api/client";
+import type { RequirementResolution } from "#frontend/lib/plugins/capabilities";
 import { PLUGIN_CATEGORY_LABELS, type PluginManifest } from "#frontend/lib/plugins/types";
 
 import { PluginInstallConsentDialog } from "./plugin-install-consent";
@@ -18,6 +19,11 @@ import { CATEGORY_ICONS, storeEntryState } from "./plugin-settings-helpers";
 import { PluginIcon } from "./plugin-icon";
 import { PluginPermissionList, PluginPermissionUnlisted } from "./plugin-permission-list";
 import { findNewPluginPermissions } from "./plugin-permissions";
+import { PluginRequirementSummary } from "./plugin-requirement-summary";
+import {
+    type PluginRequirementsSummary,
+    storeRequirementPlan,
+} from "./plugin-requirements";
 import { PluginTrustBadge } from "./plugin-trust-badge";
 
 export type StorePluginCardProps = {
@@ -31,6 +37,10 @@ export type StorePluginCardProps = {
     onInstall: () => void | Promise<void>;
     onUpdate: () => void | Promise<void>;
     onUninstall: () => void;
+    /** Capabilities this listed version declares and whether they resolve. */
+    requirements?: PluginRequirementsSummary;
+    /** What installing or updating it needs first; absent means nothing. */
+    resolution?: RequirementResolution;
 };
 
 type ConsentAction = "install" | "update";
@@ -46,6 +56,8 @@ export function StorePluginCard({
     onInstall,
     onUpdate,
     onUninstall,
+    requirements,
+    resolution,
 }: StorePluginCardProps) {
     const [consentAction, setConsentAction] = useState<ConsentAction | null>(null);
     const CategoryIcon = CATEGORY_ICONS[plugin.category];
@@ -56,6 +68,10 @@ export function StorePluginCard({
         plugin,
         installedPlugin,
     );
+    const installPlan = storeRequirementPlan("install", resolution);
+    const updatePlan = storeRequirementPlan("update", resolution);
+    // The line under the description belongs to whichever action is on screen.
+    const activePlan = canUpdate ? updatePlan : installed ? undefined : installPlan;
     const permissions = plugin.permissions;
     const consentPermissions =
         consentAction === "update"
@@ -118,11 +134,21 @@ export function StorePluginCard({
                         <button
                             type="button"
                             className="plugin-update-button"
-                            disabled={isBlocked || isBusy || isUpdating}
+                            disabled={
+                                isBlocked ||
+                                isBusy ||
+                                isUpdating ||
+                                Boolean(updatePlan.blockedReason)
+                            }
+                            title={updatePlan.blockedReason}
                             onClick={requestUpdate}
                         >
                             <RefreshCw size={15} aria-hidden="true" />
-                            {isUpdating ? "Updating..." : `Update to ${plugin.version}`}
+                            {isUpdating
+                                ? "Updating..."
+                                : updatePlan.label === "Update"
+                                  ? `Update to ${plugin.version}`
+                                  : updatePlan.label}
                         </button>
                     )}
                     {upToDate && (
@@ -154,8 +180,13 @@ export function StorePluginCard({
                         <button
                             type="button"
                             className="plugin-install-button"
-                            disabled={isBlocked || isBusy || Boolean(incompatibility)}
-                            title={incompatibility}
+                            disabled={
+                                isBlocked ||
+                                isBusy ||
+                                Boolean(incompatibility) ||
+                                Boolean(installPlan.blockedReason)
+                            }
+                            title={incompatibility ?? installPlan.blockedReason}
                             onClick={() => setConsentAction("install")}
                         >
                             <Download size={15} aria-hidden="true" />
@@ -163,13 +194,21 @@ export function StorePluginCard({
                                 ? "Installing..."
                                 : incompatibility
                                   ? "Unavailable"
-                                  : "Install"}
+                                  : installPlan.label}
                         </button>
                     )}
                 </div>
             </header>
 
             {plugin.description && <p>{plugin.description}</p>}
+
+            {activePlan?.detail && (
+                <p className="plugin-requirement-hint">{activePlan.detail}</p>
+            )}
+
+            {activePlan?.blockedReason && (
+                <p className="plugin-requirement-blocked">{activePlan.blockedReason}</p>
+            )}
 
             {incompatibility && (
                 <div className="plugin-warning-panel" role="note">
@@ -211,6 +250,13 @@ export function StorePluginCard({
                 )}
             </dl>
 
+            {requirements && (
+                <PluginRequirementSummary
+                    summary={requirements}
+                    showInstallHint={false}
+                />
+            )}
+
             {permissions === undefined ? (
                 <PluginPermissionUnlisted />
             ) : permissions.length === 0 ? (
@@ -240,6 +286,7 @@ export function StorePluginCard({
                                 permissions={consentPermissions}
                                 label="New permissions"
                             />
+                            {updatePlan.detail && <p>{updatePlan.detail}</p>}
                             <p className="plugin-permission-note">
                                 Permissions describe what a plugin may use, but they are
                                 not a sandbox: installed plugins run as trusted browser
@@ -255,6 +302,18 @@ export function StorePluginCard({
                     plugin={plugin}
                     isBusy={isBusy}
                     confirmDisabled={isBlocked}
+                    intro={
+                        installPlan.detail ? (
+                            <>
+                                <p>
+                                    SmileyChat will download this extension from the
+                                    verified registry, install it, and enable it right
+                                    away.
+                                </p>
+                                <p>{installPlan.detail}</p>
+                            </>
+                        ) : undefined
+                    }
                     onConfirm={confirmConsent}
                     onClose={() => setConsentAction(null)}
                 />

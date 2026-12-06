@@ -14,6 +14,11 @@ import { isAbortError } from "../common/abort";
 
 import type { ConnectionSecrets, ConnectionSettings } from "../connections/config";
 import type { PluginGrantsPayload } from "../plugins/grants";
+import type {
+    PluginCapabilityProvision,
+    PluginCapabilityRequirement,
+    RequirementState,
+} from "../plugins/capabilities";
 import type { PluginProfile, PluginProfilesState } from "../plugins/profiles";
 import type { PluginCategory, PluginManifest } from "../plugins/types";
 import type { AppPreferences } from "../preferences/types";
@@ -173,16 +178,57 @@ async function fetchLocalApi(
     }
 }
 
+/**
+ * A local API request that answered with a non-success status.
+ *
+ * `code` is the server's machine-readable reason (`requirements-unmet`,
+ * `requirements-missing`, ...) and `body` is the JSON it sent, so a caller can
+ * react to a 409 instead of only showing its text. `message` still reads like
+ * every other request failure, so existing error reporting keeps working.
+ */
+export class ApiError extends Error {
+    readonly status: number;
+    readonly code: string | undefined;
+    readonly body: unknown;
+
+    constructor(message: string, status: number, code?: string, body?: unknown) {
+        super(message);
+        this.name = "ApiError";
+        this.status = status;
+        this.code = code;
+        this.body = body;
+    }
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     const response = await localApiFetch(path, init);
 
     if (!response.ok) {
-        throw new Error(
-            `${init?.method ?? "GET"} ${path} failed: ${response.status}${await responseErrorSuffix(response)}`,
-        );
+        throw await apiErrorFromResponse(response, init?.method ?? "GET", path);
     }
 
     return (await response.json()) as T;
+}
+
+async function apiErrorFromResponse(response: Response, method: string, path: string) {
+    const text = await response.text();
+    let body: unknown;
+
+    try {
+        body = text.trim() ? (JSON.parse(text) as unknown) : undefined;
+    } catch {
+        body = undefined;
+    }
+
+    const code = isRecord(body) && typeof body.code === "string" ? body.code : undefined;
+    const detail = bodyMessage(body) ?? (text.trim() ? text.slice(0, 500) : "");
+
+    return new ApiError(
+        `${method} ${path} failed: ${response.status}${detail ? ` - ${detail}` : ""}`,
+        response.status,
+        code,
+        body,
+    );
 }
 
 async function getCsrfToken() {
@@ -221,6 +267,37 @@ async function responseErrorSuffix(response: Response) {
     return message ? ` - ${message}` : "";
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The human sentence inside an API error body, when it has one. */
+function bodyMessage(body: unknown) {
+    if (!isRecord(body)) {
+        return undefined;
+    }
+
+    if (typeof body.code === "string") {
+        if (typeof body.error === "string") {
+            return apiErrorMessage(body.code, body.error);
+        }
+
+        if (typeof body.message === "string") {
+            return apiErrorMessage(body.code, body.message);
+        }
+    }
+
+    if (typeof body.error === "string") {
+        return body.error;
+    }
+
+    if (typeof body.message === "string") {
+        return body.message;
+    }
+
+    return undefined;
+}
+
 async function responseErrorMessage(response: Response) {
     try {
         const text = await response.text();
@@ -231,45 +308,10 @@ async function responseErrorMessage(response: Response) {
 
         try {
             const body = JSON.parse(text) as unknown;
+            const message = bodyMessage(body);
 
-            if (
-                body &&
-                typeof body === "object" &&
-                "code" in body &&
-                typeof body.code === "string" &&
-                "error" in body &&
-                typeof body.error === "string"
-            ) {
-                return apiErrorMessage(body.code, body.error);
-            }
-
-            if (
-                body &&
-                typeof body === "object" &&
-                "code" in body &&
-                typeof body.code === "string" &&
-                "message" in body &&
-                typeof body.message === "string"
-            ) {
-                return apiErrorMessage(body.code, body.message);
-            }
-
-            if (
-                body &&
-                typeof body === "object" &&
-                "error" in body &&
-                typeof body.error === "string"
-            ) {
-                return body.error;
-            }
-
-            if (
-                body &&
-                typeof body === "object" &&
-                "message" in body &&
-                typeof body.message === "string"
-            ) {
-                return body.message;
+            if (message) {
+                return message;
             }
         } catch {
             return text.slice(0, 500);
@@ -388,6 +430,12 @@ export type PluginRegistryEntry = {
     apiVersion?: number;
     /** Oldest SmileyChat release that can run the listed artifact. */
     minAppVersion?: string;
+    /**
+     * Capabilities the listed artifact provides and requires, normalized by the
+     * registry endpoint. The Store shows them before the plugin is installed.
+     */
+    provides?: PluginCapabilityProvision[];
+    requires?: PluginCapabilityRequirement[];
     artifact: { url: string };
 };
 
@@ -401,28 +449,131 @@ export function loadPluginRegistry() {
     return requestJson<PluginRegistryPayload>("/api/plugins/registry");
 }
 
-export function installPlugin(pluginId: string) {
-    return requestJson<{
-        ok: true;
-        plugin: PluginManifest;
-        plugins: PluginManifest[];
-    }>("/api/plugins/install", jsonInit("POST", { pluginId }));
+/** One capability that blocked an enable, as the server reports it. */
+export type UnmetPluginRequirement = {
+    capability: string;
+    version: number;
+    state: RequirementState;
+    /** Installed plugins that matter for this state (the `providers` list). */
+    providers: Array<{ id: string; name?: string }>;
+};
+
+/** One hard requirement nothing installed or listed can provide. */
+export type MissingPluginRequirement = {
+    capability: string;
+    version: number;
+    optional: boolean;
+};
+
+/** The 409 body of an enable, install or update that needs providers first. */
+export type PluginRequirementResolutionBody = {
+    install: string[];
+    enable: string[];
+    unresolved: MissingPluginRequirement[];
+};
+
+export type PluginInstallOptions = {
+    /**
+     * Install and enable the hard requirements in the same request. The server
+     * answers 409 `requirements-missing` when they are needed and unspecified.
+     */
+    withRequirements?: boolean;
+};
+
+export type PluginInstallResult = {
+    ok: true;
+    plugin: PluginManifest;
+    plugins: PluginManifest[];
+    /** Provider ids the request installed for the plugin, in install order. */
+    installedRequirements?: string[];
+    /** Provider ids the request enabled for the plugin. */
+    enabledRequirements?: string[];
+};
+
+function isUnmetPluginRequirement(value: unknown): value is UnmetPluginRequirement {
+    return (
+        isRecord(value) &&
+        typeof value.capability === "string" &&
+        typeof value.version === "number" &&
+        typeof value.state === "string" &&
+        Array.isArray(value.providers)
+    );
+}
+
+/**
+ * The requirement statuses behind a 409 `requirements-unmet`, or `undefined`
+ * when the error is something else.
+ */
+export function unmetPluginRequirements(
+    error: unknown,
+): UnmetPluginRequirement[] | undefined {
+    if (!(error instanceof ApiError) || error.code !== "requirements-unmet") {
+        return undefined;
+    }
+
+    if (!isRecord(error.body) || !Array.isArray(error.body.unmet)) {
+        return undefined;
+    }
+
+    return error.body.unmet.filter(isUnmetPluginRequirement);
+}
+
+/**
+ * What an install or update would need first, or `undefined` when the error is
+ * something else. A 409 `requirements-missing` is the server asking for
+ * `withRequirements: true`.
+ */
+export function missingPluginRequirements(
+    error: unknown,
+): PluginRequirementResolutionBody | undefined {
+    if (!(error instanceof ApiError) || error.code !== "requirements-missing") {
+        return undefined;
+    }
+
+    if (!isRecord(error.body)) {
+        return undefined;
+    }
+
+    const { install, enable, unresolved } = error.body;
+
+    if (!Array.isArray(install) || !Array.isArray(enable) || !Array.isArray(unresolved)) {
+        return undefined;
+    }
+
+    return {
+        install: install.filter((id): id is string => typeof id === "string"),
+        enable: enable.filter((id): id is string => typeof id === "string"),
+        unresolved: unresolved.filter(
+            (item): item is MissingPluginRequirement =>
+                isRecord(item) &&
+                typeof item.capability === "string" &&
+                typeof item.version === "number",
+        ),
+    };
+}
+
+export function installPlugin(pluginId: string, options: PluginInstallOptions = {}) {
+    return requestJson<PluginInstallResult>(
+        "/api/plugins/install",
+        jsonInit("POST", {
+            pluginId,
+            ...(options.withRequirements ? { withRequirements: true } : {}),
+        }),
+    );
 }
 
 export function installManualArtifact(artifactUrl: string) {
-    return requestJson<{
-        ok: true;
-        plugin: PluginManifest;
-        plugins: PluginManifest[];
-    }>("/api/plugins/install", jsonInit("POST", { artifactUrl }));
+    return requestJson<PluginInstallResult>(
+        "/api/plugins/install",
+        jsonInit("POST", { artifactUrl }),
+    );
 }
 
-export function updatePlugin(pluginId: string) {
-    return requestJson<{
-        ok: true;
-        plugin: PluginManifest;
-        plugins: PluginManifest[];
-    }>(`/api/plugins/${encodeURIComponent(pluginId)}/update`, jsonInit("POST", {}));
+export function updatePlugin(pluginId: string, options: PluginInstallOptions = {}) {
+    return requestJson<PluginInstallResult>(
+        `/api/plugins/${encodeURIComponent(pluginId)}/update`,
+        jsonInit("POST", options.withRequirements ? { withRequirements: true } : {}),
+    );
 }
 
 export function uninstallPlugin(
@@ -435,6 +586,8 @@ export function uninstallPlugin(
         pluginId: string;
         deleteData: boolean;
         plugins: PluginManifest[];
+        /** Plugins switched off because they lost a hard requirement. */
+        cascadeDisabled?: string[];
     }>(`/api/plugins/${encodeURIComponent(pluginId)}${query}`, {
         method: "DELETE",
     });
@@ -445,6 +598,8 @@ export function savePluginEnabled(pluginId: string, enabled: boolean) {
         ok: true;
         plugin?: PluginManifest;
         plugins?: PluginManifest[];
+        /** Plugins switched off because they lost a hard requirement. */
+        cascadeDisabled?: string[];
     }>(`/api/plugins/${encodeURIComponent(pluginId)}`, jsonInit("PUT", { enabled }));
 }
 

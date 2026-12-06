@@ -31,6 +31,8 @@ import { PluginIcon } from "./plugin-icon";
 import { PluginPermissionGrants } from "./plugin-permission-grants";
 import { PluginPermissionList } from "./plugin-permission-list";
 import { formatPluginPermissionList } from "./plugin-permissions";
+import { PluginRequirementSummary } from "./plugin-requirement-summary";
+import type { PluginRequirementsSummary } from "./plugin-requirements";
 import { PluginTrustBadge } from "./plugin-trust-badge";
 import { ManagedPluginSettingsSection } from "./managed-plugin-settings-section";
 
@@ -54,6 +56,10 @@ export type PluginCardProps = {
     grantedPermissions?: readonly string[];
     grantBusy?: boolean;
     onToggleGrant?: (permission: GrantablePluginPermission, granted: boolean) => void;
+    /** Capabilities this plugin declares and whether they are met. */
+    requirements?: PluginRequirementsSummary;
+    /** Turn the listed providers on, then this plugin. */
+    onEnableWithProviders?: (providerIds: string[]) => void;
 };
 
 export function PluginCard({
@@ -74,6 +80,8 @@ export function PluginCard({
     grantedPermissions = [],
     grantBusy = false,
     onToggleGrant,
+    requirements,
+    onEnableWithProviders,
 }: PluginCardProps) {
     const enabled = plugin.enabled !== false;
     const category: PluginCategory = plugin.category ?? "other";
@@ -86,6 +94,9 @@ export function PluginCard({
     const canUpdate = plugin.install?.source === "registry" && Boolean(availableVersion);
     const canReinstall = plugin.install?.source === "manual-artifact";
     const serverStatus = pluginServerStatusLine(plugin, grantedPermissions);
+    // The server refuses an enable whose hard requirement is unmet, so the
+    // control says why here instead of failing after the click.
+    const blockedReason = requirements?.blockedReason;
 
     return (
         <article className="plugin-card">
@@ -124,18 +135,28 @@ export function PluginCard({
                         <span>{plugin.id}</span>
                     </div>
                 </div>
-                <label className="plugin-toggle">
-                    <input
-                        type="checkbox"
-                        checked={enabled}
-                        disabled={requestState === "loading"}
-                        onChange={onToggle}
-                    />
-                    <span className="plugin-toggle-track" aria-hidden="true">
-                        <span />
-                    </span>
-                    <span>{enabled ? "Enabled" : "Disabled"}</span>
-                </label>
+                <div className="plugin-toggle-group">
+                    <label className="plugin-toggle">
+                        <input
+                            type="checkbox"
+                            checked={enabled}
+                            disabled={
+                                requestState === "loading" ||
+                                // Blocked plugins can still be switched off: only
+                                // enabling is refused.
+                                (!enabled && Boolean(blockedReason))
+                            }
+                            onChange={onToggle}
+                        />
+                        <span className="plugin-toggle-track" aria-hidden="true">
+                            <span />
+                        </span>
+                        <span>{enabled ? "Enabled" : "Disabled"}</span>
+                    </label>
+                    {blockedReason && (
+                        <small className="plugin-toggle-note">{blockedReason}</small>
+                    )}
+                </div>
             </header>
 
             {plugin.description && <p>{plugin.description}</p>}
@@ -199,6 +220,14 @@ export function PluginCard({
                     </dd>
                 </div>
             </dl>
+
+            {requirements && (
+                <PluginRequirementSummary
+                    summary={requirements}
+                    onEnableProviders={onEnableWithProviders}
+                    enableDisabled={requestState === "loading"}
+                />
+            )}
 
             {plugin.permissions && plugin.permissions.length > 0 && (
                 <PluginPermissionList permissions={plugin.permissions} />

@@ -1026,6 +1026,103 @@
     font-size: 0.8rem;
 }
 
+/* Capability requirements: the permission list's chips and rows, so provides
+   and requires read as part of the card instead of a second widget. */
+.plugin-requirements {
+    display: grid;
+    gap: 8px;
+}
+
+/* The reason sits under the enable control, so a disabled switch never needs a
+   tooltip to explain itself. */
+.plugin-toggle-group {
+    display: flex;
+    flex: 0 0 auto;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+    max-width: 240px;
+}
+
+.plugin-toggle-note {
+    color: #f0c879;
+    font-size: 0.7rem;
+    line-height: 1.35;
+    text-align: right;
+}
+
+.plugin-requirement-action {
+    display: inline-flex;
+    align-items: center;
+    justify-self: start;
+    gap: 7px;
+    min-height: 34px;
+    border: 1px solid #303440;
+    border-radius: 8px;
+    background: #242832;
+    color: #ececf1;
+    font-weight: 700;
+    padding: 0 10px;
+}
+
+.plugin-requirement-action:hover:not(:disabled) {
+    border-color: #53627c;
+    background: #2c313d;
+}
+
+.plugin-requirement-action:disabled {
+    cursor: not-allowed;
+    opacity: 0.62;
+}
+
+.plugin-requirement-hint {
+    margin: 0;
+    color: #9ea4b3;
+    font-size: 0.78rem;
+    line-height: 1.4;
+}
+
+.plugin-requirement-blocked {
+    margin: 0;
+    color: #f0c879;
+    font-size: 0.78rem;
+    font-weight: 600;
+    line-height: 1.4;
+}
+
+/* Plugins a disable or uninstall would take down with it. */
+.plugin-dependents {
+    display: grid;
+    gap: 6px;
+    border: 1px solid #5d4a24;
+    border-radius: 8px;
+    background: #211d16;
+    padding: 9px 10px;
+}
+
+.plugin-dependents p {
+    margin: 0;
+    color: #e7c98a;
+    font-size: 0.82rem;
+    line-height: 1.4;
+}
+
+.plugin-dependents ul {
+    display: grid;
+    gap: 2px;
+    margin: 0;
+    padding-left: 18px;
+    color: #f0c879;
+    font-size: 0.8rem;
+    line-height: 1.35;
+}
+
+@media (max-width: 640px) {
+    .plugin-requirement-action {
+        min-height: 40px;
+    }
+}
+
 .plugin-global-warning,
 .plugin-warning-panel {
     display: grid;
