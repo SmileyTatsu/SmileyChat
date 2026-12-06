@@ -1,6 +1,7 @@
 import { ImagePlus, ListPlus, SlidersHorizontal, Star, X } from "lucide-preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useId, useRef, useState } from "preact/hooks";
 
+import { TagInput } from "#frontend/components/ui/tag-input";
 import { uploadCharacterAvatar } from "#frontend/lib/api/client";
 import { characterInitialAvatar } from "#frontend/lib/characters/avatar";
 import {
@@ -10,6 +11,7 @@ import {
     setCharacterDialogueColor,
     setCharacterTagline,
 } from "#frontend/lib/characters/normalize";
+import type { TagCount } from "#frontend/lib/characters/tag-list";
 import { createId } from "#frontend/lib/common/ids";
 import type { PluginAppSnapshot } from "#frontend/lib/plugins/types";
 import type { LorebookCollection } from "#frontend/lib/lorebooks/types";
@@ -38,6 +40,7 @@ type CharacterPanelProps = {
     isOpen: boolean;
     lorebookCollection: LorebookCollection;
     pluginSnapshot: PluginAppSnapshot | undefined;
+    tagSuggestions?: TagCount[];
     onBeforeAvatarUpload?: () => void | Promise<void>;
     onChange: (character: SmileyCharacter) => void;
     onClose: () => void;
@@ -55,6 +58,7 @@ export function CharacterPanel({
     isOpen,
     lorebookCollection,
     pluginSnapshot,
+    tagSuggestions,
     onBeforeAvatarUpload,
     onChange,
     onClose,
@@ -63,6 +67,7 @@ export function CharacterPanel({
     onUpdateChatMetadata,
 }: CharacterPanelProps) {
     const avatarInputRef = useRef<HTMLInputElement>(null);
+    const tagsInputId = useId();
     const alternateGreetingKeysRef = useRef<{
         characterId: string;
         keys: string[];
@@ -85,16 +90,6 @@ export function CharacterPanel({
 
     function updateField(field: keyof TavernCardDataV2, value: string) {
         updateCharacterData({ ...character.data, [field]: value });
-    }
-
-    function updateStringList(field: "alternate_greetings" | "tags", value: string) {
-        updateCharacterData({
-            ...character.data,
-            [field]: value
-                .split(/\r?\n/)
-                .map((item) => item.trim())
-                .filter(Boolean),
-        });
     }
 
     function updateAlternateGreeting(index: number, value: string) {
@@ -612,12 +607,18 @@ export function CharacterPanel({
                                             }
                                         />
                                     </label>
-                                    <label>
+                                    <label htmlFor={tagsInputId}>
                                         Tags
-                                        <CharacterTagsTextarea
+                                        <TagInput
+                                            id={tagsInputId}
                                             tags={character.data.tags}
-                                            onChange={(value) =>
-                                                updateStringList("tags", value)
+                                            ariaLabel="Tags"
+                                            suggestions={tagSuggestions}
+                                            onChange={(tags) =>
+                                                updateCharacterData({
+                                                    ...character.data,
+                                                    tags,
+                                                })
                                             }
                                         />
                                     </label>
@@ -780,34 +781,4 @@ export function CharacterPanel({
 
 function createAlternateGreetingKey() {
     return createId("alternate-greeting");
-}
-
-function CharacterTagsTextarea({
-    tags,
-    onChange,
-}: {
-    tags: string[];
-    onChange: (value: string) => void;
-}) {
-    const canonical = tags.join("\n");
-    const [draft, setDraft] = useState(canonical);
-    const [focused, setFocused] = useState(false);
-
-    useEffect(() => {
-        if (!focused) {
-            setDraft(canonical);
-        }
-    }, [canonical, focused]);
-
-    return (
-        <CountedTextarea
-            value={draft}
-            onFocus={() => setFocused(true)}
-            onInput={(event) => setDraft(event.currentTarget.value)}
-            onBlur={() => {
-                setFocused(false);
-                onChange(draft);
-            }}
-        />
-    );
 }

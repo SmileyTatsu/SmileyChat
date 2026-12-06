@@ -28,6 +28,7 @@ import {
     saveConnectionSettings,
 } from "#frontend/lib/api/client";
 import { characterInitialAvatar } from "#frontend/lib/characters/avatar";
+import { collectTagCounts } from "#frontend/lib/characters/tag-list";
 import {
     getSmileyGroupMetadata,
     groupWorkspaceId,
@@ -435,6 +436,12 @@ export function App() {
 
         return names;
     }, [characterSummaries.characters]);
+
+    // Library tags, offered as suggestions while editing a character's tags.
+    const tagSuggestions = useMemo(
+        () => collectTagCounts(characterSummaries.characters.map((item) => item.tags)),
+        [characterSummaries.characters],
+    );
 
     useEffect(() => {
         latestPreferencesRef.current = preferences;
@@ -1495,6 +1502,7 @@ export function App() {
                     isOpenSignal={characterOpenSignal}
                     lorebookCollection={lorebookCollection}
                     pluginSnapshot={pluginSnapshot}
+                    tagSuggestions={tagSuggestions}
                     onChange={handleCharacterPanelChange}
                     onBeforeAvatarUpload={handleCharacterPanelBeforeAvatarUpload}
                     onClose={() => {

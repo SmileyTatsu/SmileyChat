@@ -2,9 +2,10 @@ import sharedStyles from "../shared-ui.css?raw";
 import styles from "./styles.css?raw";
 
 import { BookOpen, Plus, Save, Search, Trash2 } from "lucide-preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useId, useMemo, useRef, useState } from "preact/hooks";
 
 import { ConfirmDialog } from "#frontend/components/ui/confirm-dialog";
+import { TagInput } from "#frontend/components/ui/tag-input";
 import {
     addLorebookEntry,
     deleteLorebookEntry,
@@ -633,6 +634,9 @@ function EntryEditor({
     onChange: (patch: Partial<LorebookEntry>, debounced?: boolean) => void;
     onDelete: () => void;
 }) {
+    const primaryKeysId = useId();
+    const secondaryKeysId = useId();
+
     return (
         <div className="lbm-entry-editor">
             <div className="lbm-entry-editor-header">
@@ -701,20 +705,32 @@ function EntryEditor({
             {tab === "triggers" && (
                 <div className="lbm-form">
                     <section>
-                        <TextField
-                            label="Primary Keys"
-                            value={entry.keys.join(", ")}
-                            onChange={(value) =>
-                                onChange({ keys: splitList(value) }, true)
-                            }
-                        />
-                        <TextField
-                            label="Secondary Keys"
-                            value={entry.secondaryKeys.join(", ")}
-                            onChange={(value) =>
-                                onChange({ secondaryKeys: splitList(value) }, true)
-                            }
-                        />
+                        <label className="lbm-field" htmlFor={primaryKeysId}>
+                            <span>Primary Keys</span>
+                            <TagInput
+                                id={primaryKeysId}
+                                tags={entry.keys}
+                                ariaLabel="Primary Keys"
+                                commaSeparates={false}
+                                maxTagLength={200}
+                                placeholder="Add a key and press Enter"
+                                onChange={(tags) => onChange({ keys: tags }, true)}
+                            />
+                        </label>
+                        <label className="lbm-field" htmlFor={secondaryKeysId}>
+                            <span>Secondary Keys</span>
+                            <TagInput
+                                id={secondaryKeysId}
+                                tags={entry.secondaryKeys}
+                                ariaLabel="Secondary Keys"
+                                commaSeparates={false}
+                                maxTagLength={200}
+                                placeholder="Add a key and press Enter"
+                                onChange={(tags) =>
+                                    onChange({ secondaryKeys: tags }, true)
+                                }
+                            />
+                        </label>
                         <label className="lbm-field">
                             <span>Selective Logic</span>
                             <select
@@ -1015,17 +1031,6 @@ function createEntry(): LorebookEntry {
         ignoreBudget: false,
         extensions: {},
     };
-}
-
-function splitList(value: string) {
-    return Array.from(
-        new Set(
-            value
-                .split(",")
-                .map((item) => item.trim())
-                .filter(Boolean),
-        ),
-    );
 }
 
 function numericValue(

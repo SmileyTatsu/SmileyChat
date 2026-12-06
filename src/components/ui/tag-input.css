@@ -1,0 +1,196 @@
+/* TagInput: chip field that borrows the box of the text inputs it sits among. */
+
+.tag-input {
+    display: grid;
+    gap: 6px;
+    width: 100%;
+    min-width: 0;
+    color: #ececf1;
+    font: inherit;
+}
+
+/* Same box as `.character-form input` (App.css: surface fill, inset ring,
+   no border) so the field sits flush with the Creator input beside it. */
+.tag-input-field {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-width: 0;
+    min-height: 39px;
+    box-sizing: border-box;
+    padding: 5px 7px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background-color: var(--surface-3, #22252e);
+    box-shadow:
+        var(--ring-control, inset 0 0 0 1px rgba(255, 255, 255, 0.035)),
+        inset 0 2px 5px rgba(0, 0, 0, 0.12);
+    cursor: text;
+}
+
+.tag-input-field:focus-within {
+    background-color: color-mix(in srgb, var(--surface-3, #22252e) 82%, white);
+    box-shadow:
+        var(--ring-focus, 0 0 0 2px rgba(126, 160, 255, 0.42)),
+        inset 0 2px 5px rgba(0, 0, 0, 0.12);
+}
+
+/* LoreBooks entries use `.lbm-field` (src/core-extensions/lorebooks/styles.css).
+   Mirror that file's input box — solid border, darker fill, no ring — without
+   editing it. */
+.lbm-field .tag-input-field {
+    min-height: 38px;
+    padding: 4px 6px;
+    border: 1px solid #303440;
+    background-color: #101218;
+    box-shadow: none;
+}
+
+.lbm-field .tag-input-field:focus-within {
+    border-color: #7e8fb4;
+    background-color: #101218;
+    box-shadow: var(--ring-focus, 0 0 0 2px rgba(126, 160, 255, 0.42));
+}
+
+/* Neutralise the panel's own `input` rules (they would paint a second box
+   inside the chip field). */
+.tag-input .tag-input-control {
+    flex: 1 1 96px;
+    width: auto;
+    min-width: 72px;
+    height: 26px;
+    margin: 0;
+    padding: 0 2px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    color: #ececf1;
+    font: inherit;
+    outline: none;
+}
+
+.tag-input .tag-input-control:focus {
+    background: transparent;
+    box-shadow: none;
+}
+
+.tag-input .tag-input-control::placeholder {
+    color: #7f889b;
+}
+
+/* Chip palette mirrors `.character-search-tag-badge`
+   (src/features/characters/search/character-search.css), which is not shareable
+   without editing that file. */
+.tag-input-chip {
+    display: inline-flex;
+    flex: 0 1 auto;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+    max-width: 100%;
+    padding: 1px 3px 1px 6px;
+    border: 1px solid rgba(126, 160, 255, 0.25);
+    border-radius: 4px;
+    background: rgba(126, 160, 255, 0.15);
+    color: #9cbaff;
+    font-size: 0.72rem;
+    font-weight: 600;
+    line-height: 1.2;
+}
+
+.tag-input-chip-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.tag-input-chip-remove {
+    display: grid;
+    flex: 0 0 auto;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    border: 0;
+    border-radius: 3px;
+    background: transparent;
+    box-shadow: none;
+    color: inherit;
+    opacity: 0.72;
+}
+
+.tag-input-chip-remove:hover {
+    color: #cfe0ff;
+    opacity: 1;
+}
+
+.tag-input-chip-remove:focus-visible {
+    outline: 2px solid #7ea0ff;
+    outline-offset: -2px;
+    opacity: 1;
+}
+
+.tag-input-suggestions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-width: 0;
+}
+
+.tag-input-suggestion {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    min-width: 0;
+    min-height: 24px;
+    box-sizing: border-box;
+    padding: 2px 8px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 999px;
+    background: var(--surface-3, #22252e);
+    color: #c4cad8;
+    font-size: 0.72rem;
+    font-weight: 600;
+    line-height: 1.2;
+}
+
+.tag-input-suggestion:hover {
+    background: var(--surface-4, #282d38);
+    color: #ececf1;
+}
+
+.tag-input-suggestion:focus-visible {
+    outline: 2px solid #7ea0ff;
+    outline-offset: -2px;
+}
+
+.tag-input-suggestion-count {
+    flex: 0 0 auto;
+    color: #7f889b;
+    font-weight: 500;
+}
+
+@media (max-width: 640px) {
+    .tag-input-field {
+        min-height: 44px;
+    }
+
+    .tag-input-suggestion {
+        min-height: 40px;
+    }
+
+    /* Grow the remove hit area to 40px with padding + negative margin so the
+       chip itself keeps its size. */
+    .tag-input-chip-remove {
+        box-sizing: content-box;
+        width: 16px;
+        height: 16px;
+        padding: 12px;
+        margin: -12px;
+    }
+}
