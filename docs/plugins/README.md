@@ -32,6 +32,7 @@ Current plugin surfaces:
 - Connection secrets, gated by a separate approval.
 - Message and utility helpers (`api.messages`, `api.util`).
 - Plugin-owned JSON storage.
+- Shared capabilities between plugins: `provides` / `requires` in `plugin.json`, and `api.services.provide` / `api.services.use` at runtime.
 
 Plugin API permissions are runtime declarations checked by most protected hooks. A plugin that calls a protected API without the matching manifest permission fails to load or fails when that API is called, but plugins are trusted local code and are not sandboxed.
 

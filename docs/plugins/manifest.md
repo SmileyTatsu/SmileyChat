@@ -46,6 +46,42 @@ Optional oldest SmileyChat release that can run the plugin, as a version such as
 
 A plugin that uses `serverMain` should set `minAppVersion` to the first SmileyChat release that includes plugin server modules, so the Store does not offer it to a build that would ignore the field. Older builds ignore `serverMain` entirely and expose no `api.host`.
 
+`provides`
+
+Optional list of capabilities this plugin registers at runtime through `api.services.provide`. An entry is `"embeddings@1"` or `{ "id": "embeddings", "version": 1 }`; an omitted `version` means `1`, and the version the plugin registers must match the declaration.
+
+Capability ids use lowercase letters, digits, `-`, and `.`, start with a letter, never start or end with a separator or repeat one, and are at most 64 characters long. An id without a dot belongs to SmileyChat: `embeddings` is the only one today, and its contract is the `EmbeddingsService` type documented in the [Plugin API Reference](api-reference.md#apiservices). Anything else must be namespaced, such as `acme.sql`, so two plugins cannot claim the same name.
+
+`requires`
+
+Optional list of capabilities the plugin reads through `api.services.use`. An entry is `"embeddings@1"` for a hard requirement, or `{ "capability": "embeddings", "version": 1, "optional": true }` for a soft one.
+
+A hard requirement has to hold before the plugin may run: an enabled, compatible plugin must provide the same capability **at the same major version**. `@2` is a different contract, not a minimum. Without one the plugin cannot be enabled — the server answers `409` with `code: "requirements-unmet"` and the unmet list, and Options > Plugins shows the reason — and it is not activated at startup. A soft requirement never blocks: the plugin runs without a provider and reacts to one appearing through the handle's `onChange`.
+
+The version is a whole number of `1` or higher and names the contract's major. There are no minor capability versions and no version ranges.
+
+```json
+{
+    "id": "acme-sql",
+    "name": "ACME SQL",
+    "version": "1.0.0",
+    "main": "dist/index.js",
+    "requires": ["acme.sql@1"]
+}
+```
+
+The two lists share one validator, and a malformed value is an error rather than a silent drop: a plugin that quietly lost a hard requirement would run without something it needs. Both fields must be lists; ids, versions, and `optional` must be valid; an id may not be listed twice; and a plugin cannot both provide and require the same capability. The failure reaches compatibility checking as `<name> declares invalid capabilities: <reason>`, so the plugin is listed as incompatible with that reason, the installer refuses the ZIP, and the Store disables **Install**. Registry entries go through the same parser, where a malformed value invalidates the whole entry (`502`).
+
+Registry entries mirror these declarations. An entry may carry `provides` and `requires` in the same two forms, so the Store can show them before the artifact is downloaded and resolve the requirements in advance; an artifact may require only what its entry lists. See [Capability requirements](distribution.md#capability-requirements).
+
+Options > Plugins shows a **Provides** row and a **Requires** row on the plugin card and in the Store, blocks the toggle of a plugin with an unmet hard requirement and offers **Enable <provider> too** when turning an already installed provider on is all that stands in the way, and asks for confirmation before disabling or uninstalling a plugin that enabled plugins depend on (the answer's `cascadeDisabled` lists what it switched off). A missing provider the registry can supply reads as **Install <provider> from the Store**.
+
+Recommended practice:
+
+- A consumer that cannot work without a provider should declare the requirement hard and let the app enforce it, instead of handling a missing provider itself.
+- A plugin that keeps working with less should declare `optional: true` and treat the handle's state as normal: read `status()` before using it and subscribe with `onChange`, never check only once in `activate`, because a provider can be enabled, disabled, or replaced while the app runs.
+- A provider should list only capabilities it can actually register, and call `setStatus` — or `notifyChanged` when only `get()` changed, such as the model in use — so consumers do not act on a stale `ready`.
+
 `main`
 
 Path to the browser ESM entry file, relative to the plugin folder.

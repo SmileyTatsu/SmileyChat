@@ -39,6 +39,12 @@ Enabling a listed local plugin from Options > Plugins loads it into the current 
 
 A plugin server module follows the plugin itself: it starts when the plugin is enabled, compatible, declares `serverMain` and `server:process`, and the user has approved the permission. Disabling the plugin, revoking the approval, updating it, uninstalling it, or shutting SmileyChat down stops the module and the programs it started.
 
+## Plugin Capabilities
+
+A plugin can declare that it provides a named capability - a service another plugin consumes, such as `embeddings@1` - or that it requires one. The Store shows both lists before install, Options > Plugins shows them on the card, and the app enforces consistency: a plugin cannot register or use a capability it did not declare, cannot be enabled while a hard requirement has no enabled provider, and is disabled along with its dependents when the provider goes away.
+
+That is a declaration check, not a permission boundary. A capability hands out no new power: the consumer runs the provider's code in the same page and inherits whatever it does, and a capability whose provider runs a server module, starts programs, or reads connection secrets still needs the user's separate approval of that provider's `server:process` or `connections:secrets` permission. Read `provides` / `requires` as information about how plugins fit together, not as a consent gate.
+
 ## Connection Secrets
 
 `connections:secrets` lets a plugin read the API key saved for a connection profile through `api.connections.hasApiKey` and `api.connections.getProfileWithSecrets`. Declaring it is not enough: the user approves "Use connection secrets" for that plugin in **Options > Plugins > the plugin card > Approvals**, and until then those calls throw. Bundled core extensions ship with the approval already in place because the app ships their code. The grant is stored per plugin ID in `userData/settings/plugin-grants.json`, survives restarts and updates, and is dropped when the plugin is uninstalled.

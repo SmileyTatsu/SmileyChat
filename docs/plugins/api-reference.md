@@ -58,7 +58,7 @@ These permissions are currently checked:
 | `api.events.on`, `api.events.emit`                                             | `events`                |
 | `api.host.fetch`, manifest `serverMain` loading                                | `server:process`        |
 
-`api.storage` and `api.logger` are available to loaded plugins without separate runtime permissions. `storage` is still a useful manifest label for user visibility. `api.messages` and `api.util` are pure helpers and need no permission either.
+`api.storage` and `api.logger` are available to loaded plugins without separate runtime permissions. `storage` is still a useful manifest label for user visibility. `api.messages` and `api.util` are pure helpers and need no permission either. `api.services` has no permission label either: the manifest's `provides` and `requires` are the declaration, and the runtime checks those.
 
 `connections:secrets` is the other permission that also needs a separate approval after
 install. Declaring it makes the plugin visible in Options > Plugins > Approvals as
@@ -1301,6 +1301,170 @@ Use namespaced event names to avoid collisions.
 
 Requires `events`.
 
+## `api.services`
+
+Shared capabilities: one plugin registers a named service, another consumes it. Both sides declare the capability in `plugin.json` - the provider in `provides`, the consumer in `requires` - and the runtime checks that declaration on every `provide` and `use` call. The check keeps the Store and Options honest about what a plugin does; it is a declaration check, not a sandbox. Plugins share one page and are trusted code, so a capability grants no power a plugin could not take by itself.
+
+Signatures:
+
+```ts
+provide<K extends keyof KnownServices>(capability: K, implementation: KnownServices[K], options?: ProvideServiceOptions): ServiceProvision;
+provide<T>(capability: string, implementation: T, options?: ProvideServiceOptions): ServiceProvision;
+
+use<K extends keyof KnownServices>(capability: K): ServiceHandle<KnownServices[K]>;
+use<T = unknown>(capability: string): ServiceHandle<T>;
+```
+
+The types live in `src/lib/plugins/service-types.ts`.
+
+### `api.services.provide`
+
+Registers the implementation of a capability this plugin declared:
+
+```js
+const provision = api.services.provide(
+    "embeddings",
+    {
+        info: () => ({ modelId: "local:embeddinggemma-2", label: "EmbeddingGemma 2" }),
+        embed: async (texts, { role }) => texts.map((text) => embedOne(role, text)),
+    },
+    {
+        // Optional; must match the version declared in `provides`.
+        version: 1,
+        // Optional; defaults to { state: "ready" }.
+        status: { state: "starting", message: "Loading the model" },
+    },
+);
+
+provision.setStatus({ state: "ready" }); // once it can serve requests
+provision.notifyChanged(); // e.g. the model changed but the state did not
+provision.dispose(); // unregister; the app also does this when the plugin is disabled
+```
+
+`provide` throws when the capability is not listed in the manifest's `provides`, when `version` disagrees with the declared version, or when the implementation is empty. Registering the same capability twice from one plugin replaces the first registration instead of failing.
+
+### `api.services.use`
+
+Returns a handle for a capability this plugin declared in `requires`, hard or soft. The handle exists even before a provider does:
+
+```js
+const handle = api.services.use("embeddings");
+
+handle.capability; // "embeddings"
+handle.status(); // { state: "missing" } until a provider registers
+handle.get(); // the active implementation, or undefined
+handle.require(); // the active implementation, or throws
+const off = handle.onChange((status) => {
+    // a provider registered, went away, changed status, or switched
+});
+```
+
+- `status()` is cheap; call it whenever you need the current answer. It returns `{ state, message?, providerId? }`, where `state` is `ready`, `starting`, `unavailable`, or `missing` when nothing is registered at the declared version.
+- `get()` returns the active implementation or `undefined`; `require()` throws an `Error` named `ServiceUnavailableError` that also carries `capability`.
+- `onChange(listener)` fires on registration, removal, status changes, `notifyChanged`, and when the active provider switches. It returns an unsubscribe function, and the app drops the subscription when the plugin is disabled. It stays quiet when the status a listener would see did not change.
+
+`use` throws when the capability is not listed in `requires`. An `optional` requirement uses the same call; only the manifest differs.
+
+Status semantics:
+
+- `ready`: the provider can serve requests now.
+- `starting`: registered but not usable yet, such as a model still loading.
+- `unavailable`: registered but cannot serve; `message` says why in words a user can act on.
+- `missing`: consumer side only, nothing provides the capability at that version.
+
+Provider selection: when several enabled plugins provide the same capability at the same version, a `ready` provider beats `starting`, which beats `unavailable`, and ties go to the lowest plugin id, so the choice is stable.
+
+### The `embeddings@1` contract
+
+`info()` is cheap and synchronous; re-read it after `onChange`:
+
+```js
+const info = handle.require().info();
+// { modelId: "local:embeddinggemma-2", label: "EmbeddingGemma 2", family: "gemma", dimensions: 768 }
+```
+
+`modelId` identifies the vector space. Vectors from different `modelId`s must never be compared, so a consumer keys stored vectors on it and rebuilds when it changes; it is stable for the same model and settings. `family` and `dimensions` may be absent, and `maxInputChars` is the longest single text the provider accepts when it knows it. `remote` is `true` when the texts you pass leave the device (an API endpoint): treat bulk or automatic use as something that can cost money and share the user's text, and ask or cap it. Absent or `false` means the provider keeps them local.
+
+`embed(texts, options)` resolves in input order with finite, unit-length vectors of one size:
+
+```js
+const [queryVector] = await handle.require().embed([question], {
+    role: "query", // "document" for text you store, "query" for text you search with
+    // instruction: task text for models that take one; providers may ignore it
+    // signal: AbortSignal
+});
+```
+
+`role` matters: the provider applies whatever prefix or instruction the model expects. A consumer stores text embedded as `document` and searches with `query`, or similarity drifts.
+
+`embed` rejects with an `Error` carrying `code` and `hint`. Codes: `auth`, `unreachable`, `not-found`, `rate-limit`, `server`, `bad-response`, `timeout`, `aborted`, `too-long`, `not-ready`, `not-installed`. Show `hint` to the user and branch on `code`.
+
+### Namespaced capabilities
+
+SmileyChat defines only `embeddings`. Any other id carries a dot and belongs to its author, who also owns the contract: a plugin that provides `acme.sql@1` and a plugin that requires it exchange whatever object they agree on, and the app checks only the id and the major version.
+
+```js
+// provider: plugin.json -> "provides": ["acme.sql@1"]
+api.services.provide("acme.sql", { query: (sql) => runQuery(sql) });
+
+// consumer: plugin.json -> "requires": ["acme.sql@1"]
+const db = api.services.use("acme.sql").require();
+const rows = await db.query("select 1");
+```
+
+Both sides ship their own types; there is no shared contract in SmileyChat for them to import.
+
+### A provider and a consumer
+
+Provider `plugin.json`:
+
+```json
+{ "provides": ["embeddings@1"] }
+```
+
+```js
+export function activate(api) {
+    const model = loadModel();
+    const provision = api.services.provide(
+        "embeddings",
+        {
+            info: () => ({ modelId: `local:${model.id}`, label: model.name }),
+            embed: async (texts, { role, signal }) =>
+                model.batch(
+                    texts.map((text) => model.prefix(role, text)),
+                    { signal },
+                ),
+        },
+        { status: { state: "starting", message: "Loading the model" } },
+    );
+
+    model.ready.then(() => provision.setStatus({ state: "ready" }));
+
+    return () => provision.dispose();
+}
+```
+
+Consumer `plugin.json`:
+
+```json
+{ "requires": ["embeddings@1"] }
+```
+
+```js
+export function activate(api) {
+    const handle = api.services.use("embeddings");
+    let index;
+
+    const off = handle.onChange((status) => {
+        index = status.state === "ready" ? buildIndex(handle.require()) : undefined;
+    });
+
+    return () => off();
+}
+```
+
+A consumer with a hard requirement does not need the else branch: the app refuses to enable and activate it without a provider. An `optional` one needs it, and keeps working while `status()` says `missing`.
+
 ## `api.host`
 
 Calls the plugin's own server module (`serverMain`) through the app.
@@ -1459,16 +1623,22 @@ What that does not prove:
   the gate is covered by unit tests, not by a request against a running server.
 - The UI check covered two widths (390 and 1440 px) in the dark theme only.
 
+Plugin capabilities are a newer surface than the rest of this page:
+
+- `bun test` covers the declaration parser and the requirement graph (`capabilities.test.ts`), the runtime registry, provider selection and notifications (`services.test.ts`), activation order and blocked plugins (`activation.test.ts`, `runtime.test.ts`), the server gates and error shapes (`plugins.test.ts`, `plugin-uninstall.test.ts`, `plugin-server-sync.test.ts`), and the wording Options uses (`plugin-requirements.test.ts`).
+- Verified in a browser on a throwaway copy of the built app, with a mock provider and a hard and a soft consumer installed as local plugins: the provider activates before its consumers, the details pane lists Provides and Requires, disabling the provider asks first and disables only the hard consumer (the soft one sees `missing`), and enabling the consumer is blocked with a reason until "Enable <provider> too" turns both on in order.
+- Not yet verified in the running app: a real provider and consumer pair installed through the Store - resolution, an install with `withRequirements`, and `installedRequirements` on the answer - and the real Smiley Local Engine and Semantic Memory pair. Those paths are implemented and unit-tested only.
+
 ## Local Plugin API Routes
 
 These routes are used by the app and plugin runtime:
 
 - `GET /api/plugins`: discover bundled core extensions and installed local plugin manifests.
-- `PUT /api/plugins/{pluginId}`: enable or disable one plugin.
+- `PUT /api/plugins/{pluginId}`: enable or disable one plugin with `{ "enabled": true }` or `{ "enabled": false }`. Enabling a plugin whose hard capability requirement no enabled provider meets answers `409` with `{ error, code: "requirements-unmet", unmet: [{ capability, version, state, providers }] }`, where `state` is `provider-disabled`, `version-mismatch`, or `no-provider`. Disabling always succeeds and returns `cascadeDisabled`: the enabled plugins it switched off because they needed a capability this one provided.
 - `GET /api/plugins/registry`: load the verified extension registry.
-- `POST /api/plugins/install`: install one registry plugin with `{ "pluginId": "..." }`, or install one manual HTTPS ZIP artifact with `{ "artifactUrl": "..." }` when `SMILEYCHAT_ALLOW_UNVERIFIED_PLUGINS=true`.
-- `POST /api/plugins/{pluginId}/update`: update a plugin installed by SmileyChat using `smileychat-install.json`.
-- `DELETE /api/plugins/{pluginId}`: uninstall a plugin installed by SmileyChat. Refuses core extensions and local folders without `smileychat-install.json`, keeps the plugin's `data/` folder unless `?deleteData=true`, and revokes its runtime grants.
+- `POST /api/plugins/install`: install one registry plugin with `{ "pluginId": "..." }`, or install one manual HTTPS ZIP artifact with `{ "artifactUrl": "..." }` when `SMILEYCHAT_ALLOW_UNVERIFIED_PLUGINS=true`. A plugin with hard capability requirements answers `409` with `{ error, code: "requirements-missing", install, enable, unresolved }` - the registry plugins it would install, the installed plugins it would enable, and the requirements nothing can provide. Add `"withRequirements": true` to the same body to install the providers from the registry and enable the installed ones before the target; the answer then also carries `installedRequirements` and `enabledRequirements`.
+- `POST /api/plugins/{pluginId}/update`: update a plugin installed by SmileyChat using `smileychat-install.json`. The body is optional; send `{ "withRequirements": true }` to resolve the new version's capability requirements the way an install does. A Store update whose requirements cannot be met without that flag answers the same `409` with `code: "requirements-missing"`, and the flag adds `installedRequirements` and `enabledRequirements` to the answer.
+- `DELETE /api/plugins/{pluginId}`: uninstall a plugin installed by SmileyChat. Refuses core extensions and local folders without `smileychat-install.json`, keeps the plugin's `data/` folder unless `?deleteData=true`, and revokes its runtime grants. Plugins that needed a capability the removed plugin provided are disabled first, never uninstalled, and the answer lists them in `cascadeDisabled`.
 - `POST /api/plugins/fetch`: SSRF-guarded outbound fetch for trusted local plugins with `network:fetch`, gated by `SMILEYCHAT_PLUGINS_ALLOW_OUTBOUND_FETCH=true`.
 - `GET /api/plugins/profiles`: load plugin profile state plus built-in profile definitions.
 - `PUT /api/plugins/profiles`: save plugin profile state.

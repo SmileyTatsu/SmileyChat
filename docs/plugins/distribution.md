@@ -27,6 +27,7 @@ Registry plugins use this shape:
             "status": "verified",
             "repository": "https://github.com/example/example-plugin",
             "permissions": ["chat:output", "ui:settings"],
+            "requires": ["embeddings@1"],
             "artifact": {
                 "url": "https://github.com/example/example-plugin/releases/download/v1.0.0/example-plugin-1.0.0.zip"
             }
@@ -55,6 +56,13 @@ Rules:
   field still install, and the Store shows an explicit "Permissions not listed by the
   registry" warning before install. An artifact that ships a server module must list
   `server:process` both in `plugin.json` and in the registry entry's `permissions`.
+- `provides` and `requires` are optional capability declarations, in the same two forms
+  `plugin.json` accepts (`"embeddings@1"` or an object). Listing them lets the Store show
+  what the artifact registers and needs before it is downloaded, and lets install resolve
+  the requirements in advance. An artifact may require only what its entry lists, at the
+  same version, and may not turn a listed-optional requirement into a hard one; an entry
+  that lists no `requires` refuses an artifact that requires anything. `provides` does not
+  have to match the entry, and a malformed declaration invalidates the entry.
 - SHA-256 hashes are not required for release v1.
 - Registry artifacts may be hosted on GitHub Releases (`github.com` and its
   `*.githubusercontent.com` asset redirects) or on the registry's own host. Any other
@@ -63,6 +71,28 @@ Rules:
 
 The registry is a curated trust list. It is not a sandbox and does not make plugin
 code safe to install from unknown authors.
+
+## Capability Requirements
+
+A registry plugin can need a capability another plugin provides, declared in its entry's
+`requires`. SmileyChat resolves that against what is installed and what the registry lists:
+
+1. The entry is checked before the artifact is downloaded, so a plugin whose requirements
+   cannot be met is refused without the download.
+2. Without the flag, the request answers `409` with
+   `{ error, code: "requirements-missing", install, enable, unresolved }`: `install` lists
+   the registry plugins it would add (providers before their dependents, official entries
+   first, then the lowest id), `enable` lists installed but disabled providers, and
+   `unresolved` lists the requirements nothing available provides.
+3. With `"withRequirements": true` in the install or update body, SmileyChat installs
+   those providers, enables the installed ones, then installs the target. The answer adds
+   `installedRequirements` and `enabledRequirements`.
+
+The Store turns this into one action: **Install with <provider>** instead of **Install**,
+with a line saying what else comes along, or the reason nothing available can satisfy a
+hard requirement. Options > Plugins refuses to enable a plugin whose hard requirement is
+unmet and explains why, and disabling or uninstalling a provider also disables the
+plugins that needed it after a confirmation that names them.
 
 ## Artifact Layout
 
@@ -111,7 +141,7 @@ The packaged manifest ID must match the registry entry for Store installs.
 
 ## Installation Flow
 
-When installing or updating a Store plugin, SmileyChat:
+When installing or updating a Store plugin, SmileyChat resolves the entry's capability requirements before the artifact is downloaded (see [Capability Requirements](#capability-requirements)), then:
 
 1. Fetches the registry from `SMILEYCHAT_PLUGIN_REGISTRY_URL`.
 2. Validates the registry entry and artifact URL.
@@ -165,6 +195,7 @@ installed manifest version.
   because it replaces approved code. The running module is stopped before the folder
   swap, then started again if the plugin is still enabled and approved.
 - If the registry entry for the update lists permissions the installed plugin did not declare, the Store asks for confirmation again and lists only the added permissions.
+- A new version can start requiring a capability the previous one did not. When the registry entry lists one the app cannot meet yet, the update is refused the same way as an install: the Store offers the update with its providers (sending `"withRequirements": true`), or blocks it with the requirement as the reason.
 - Local folder plugins are development-only and are not updateable by SmileyChat.
 
 If the registry is unavailable, update information is silently omitted; the
@@ -197,6 +228,8 @@ offers **Also delete this plugin's saved data**, which is off by default.
   them again.
 - `plugin.json` and `smileychat-install.json` are deleted first, so a partially
   removed folder is never discovered as an installed plugin.
+- Enabled plugins that needed a capability this plugin provided are disabled first,
+  never uninstalled, and the response lists them in `cascadeDisabled`.
 
 Uninstalling stops the plugin in the current session, removes it from Options >
 Plugins, and clears the removed plugin ID from the active plugin-profile state.

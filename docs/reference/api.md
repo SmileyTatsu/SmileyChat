@@ -106,11 +106,11 @@ These routes provide filesystem persistence to `userData/`, generation for nativ
 _See [Plugin API Reference](../plugins/api-reference.md) for full context on plugins logic._
 
 - `GET /api/plugins`: Discover bundled core extensions and installed local plugin manifests.
-- `PUT /api/plugins/:pluginId`: Enable or disable one plugin.
+- `PUT /api/plugins/:pluginId`: Enable or disable one plugin. Enabling a plugin whose hard capability requirement has no enabled provider answers `409` with `{ error, code: "requirements-unmet", unmet: [{ capability, version, state, providers }] }`; disabling returns `cascadeDisabled`, the enabled plugins that needed a capability it provided and were switched off with it.
 - `GET /api/plugins/registry`: Load the verified extension registry.
-- `POST /api/plugins/install`: Install a registry plugin or a manual ZIP artifact.
-- `POST /api/plugins/:pluginId/update`: Update a plugin installed by SmileyChat.
-- `DELETE /api/plugins/:pluginId`: Uninstall a plugin installed by SmileyChat. Refuses core extensions and local folders without `smileychat-install.json`, keeps plugin `data/` unless `?deleteData=true`, and revokes the plugin's runtime grants.
+- `POST /api/plugins/install`: Install a registry plugin or a manual ZIP artifact. A plugin with hard capability requirements answers `409` with `{ error, code: "requirements-missing", install, enable, unresolved }` unless the body carries `"withRequirements": true`, which installs the registry providers and enables the installed ones first; the answer then adds `installedRequirements` and `enabledRequirements`.
+- `POST /api/plugins/:pluginId/update`: Update a plugin installed by SmileyChat. The body is optional; `{ "withRequirements": true }` resolves the new version's capability requirements like an install, with the same `409` (`code: "requirements-missing"`) and the same `installedRequirements` / `enabledRequirements` fields on success.
+- `DELETE /api/plugins/:pluginId`: Uninstall a plugin installed by SmileyChat. Refuses core extensions and local folders without `smileychat-install.json`, keeps plugin `data/` unless `?deleteData=true`, and revokes the plugin's runtime grants. Enabled plugins that needed a capability it provided are disabled first (never uninstalled) and listed in `cascadeDisabled`.
 - `POST /api/plugins/fetch`: SSRF-guarded outbound fetch for trusted local plugins (gated by `.env`).
 - `GET /api/plugins/profiles`: Load plugin profile state.
 - `PUT /api/plugins/profiles`: Save plugin profile state.
