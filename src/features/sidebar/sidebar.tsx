@@ -18,7 +18,7 @@ import {
     X,
 } from "lucide-preact";
 import type { RefObject } from "preact";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 
 import { ConfirmDialog } from "#frontend/components/ui/confirm-dialog";
 import { loadChat } from "#frontend/lib/api/client";
@@ -49,7 +49,12 @@ import { GroupChatCreator } from "./components/group-chat-creator";
 import { GroupAvatar } from "../chat/group-avatar";
 import { useCharacterCardDrop } from "./hooks/use-character-card-drop";
 import { useSortableList } from "./hooks/use-sortable-list";
-import { formatChatCount, formatChatMeta, normalizeFilterText } from "./sidebar-helpers";
+import {
+    chatMatchesFilter,
+    formatChatCount,
+    formatChatMeta,
+    normalizeFilterText,
+} from "./sidebar-helpers";
 
 type SidebarProps = {
     activeChatId: string;
@@ -244,7 +249,7 @@ function CharacterRail({
                 <button
                     className={`character-rail-action ${isSearchOpen ? "active" : ""}`}
                     type="button"
-                    title="Find character (Ctrl+K)"
+                    title="Find character"
                     aria-label="Find character"
                     aria-pressed={isSearchOpen}
                     onClick={onToggleSearch}
@@ -424,26 +429,6 @@ export function Sidebar({
     const characterMenuRef = useRef<HTMLDivElement>(null);
     const chatMenuRef = useRef<HTMLDivElement>(null);
     const [characterSearchOpen, setCharacterSearchOpen] = useState(false);
-
-    useEffect(() => {
-        function handleGlobalKeyDown(event: KeyboardEvent) {
-            if (
-                event.defaultPrevented ||
-                event.isComposing ||
-                event.repeat ||
-                event.altKey
-            )
-                return;
-            if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
-                event.preventDefault();
-                onOpenChange(true);
-                setCharacterSearchOpen((open) => !isOpen || !open);
-            }
-        }
-
-        window.addEventListener("keydown", handleGlobalKeyDown);
-        return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-    }, [isOpen, onOpenChange]);
 
     function toggleSearch() {
         if (!isOpen) {
@@ -867,25 +852,37 @@ export function Sidebar({
             ) as Record<string, string>,
         [characters],
     );
+    const characterTagsById = useMemo(
+        () =>
+            Object.fromEntries(
+                characters.map((character) => [character.id, character.tags ?? []]),
+            ) as Record<string, string[]>,
+        [characters],
+    );
     const filteredContextualChats = useMemo(
         () =>
             hasChatFilter
                 ? // A filter searches every character's chats; the list is scoped
                   // to the active character only when the box is empty.
                   allChats.filter((chat) =>
-                      normalizeFilterText(
-                          `${chatDisplayTitle(chat)} ${formatChatMeta(chat)} ${
-                              characterNamesById[chat.characterId] ?? ""
-                          }`,
-                      ).includes(normalizedChatFilter),
+                      chatMatchesFilter(
+                          {
+                              title: chatDisplayTitle(chat),
+                              meta: formatChatMeta(chat),
+                              characterName: characterNamesById[chat.characterId] ?? "",
+                              tags: characterTagsById[chat.characterId] ?? [],
+                          },
+                          chatFilter,
+                      ),
                   )
                 : contextualChats,
         [
             allChats,
             characterNamesById,
+            characterTagsById,
+            chatFilter,
             contextualChats,
             hasChatFilter,
-            normalizedChatFilter,
         ],
     );
 
@@ -996,7 +993,7 @@ export function Sidebar({
                                 <button
                                     className="rail-icon-button"
                                     type="button"
-                                    title="Find character (Ctrl+K)"
+                                    title="Find character"
                                     aria-label="Find character"
                                     onClick={() => setCharacterSearchOpen(true)}
                                 >

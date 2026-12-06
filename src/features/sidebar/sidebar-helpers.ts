@@ -1,3 +1,4 @@
+import { matchesSearchTerms } from "#frontend/lib/characters/character-search";
 import type { ChatSummary } from "#frontend/types";
 
 export function formatChatCount(count: number) {
@@ -6,6 +7,25 @@ export function formatChatCount(count: number) {
 
 export function normalizeFilterText(value: string) {
     return value.trim().toLocaleLowerCase();
+}
+
+export type ChatFilterParts = {
+    title: string;
+    meta: string;
+    characterName: string;
+    tags: string[];
+};
+
+/**
+ * Matches a chat against the sidebar filter box: every word must appear in the
+ * title, metadata, character name or character tags, in any order, ignoring
+ * accents. `#tag` / `tag:tag` tokens work too.
+ */
+export function chatMatchesFilter(parts: ChatFilterParts, query: string) {
+    return matchesSearchTerms(
+        [parts.title, parts.meta, parts.characterName, ...parts.tags].join(" "),
+        query,
+    );
 }
 
 export function hasDraggedFiles(event: DragEvent) {

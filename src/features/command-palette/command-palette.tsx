@@ -1,11 +1,4 @@
-import {
-    MessageSquare,
-    PanelRight,
-    Plus,
-    Search,
-    Settings,
-    User,
-} from "lucide-preact";
+import { MessageSquare, PanelRight, Plus, Search, Settings, User } from "lucide-preact";
 import { Fragment } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 
@@ -14,15 +7,7 @@ import { chatDisplayTitle } from "#frontend/lib/chats/normalize";
 import type { ChatSummary } from "#frontend/lib/chats/types";
 
 import "./command-palette.css";
-
-type PaletteItem = {
-    id: string;
-    group: "Actions" | "Characters" | "Chats";
-    label: string;
-    hint?: string;
-    icon: "chat" | "character" | "action" | "panel" | "settings";
-    run: () => void;
-};
+import { filterItems, type PaletteItem } from "./palette-filter";
 
 type CommandPaletteProps = {
     characters: CharacterSummary[];
@@ -36,8 +21,6 @@ type CommandPaletteProps = {
     onSelectChat: (chatId: string) => void;
     onToggleCharacterPanel: () => void;
 };
-
-const maxResultsPerGroup = 6;
 
 export function CommandPalette({
     characters,
@@ -78,6 +61,7 @@ export function CommandPalette({
             group: "Characters",
             label: character.name,
             hint: character.tagline,
+            tags: character.tags,
             icon: "character",
             run: () => onSelectCharacter(character.id),
         }));
@@ -178,7 +162,9 @@ export function CommandPalette({
         if (event.key === "ArrowUp") {
             event.preventDefault();
             setActiveIndex(
-                (index) => (index - 1 + Math.max(1, results.length)) % Math.max(1, results.length),
+                (index) =>
+                    (index - 1 + Math.max(1, results.length)) %
+                    Math.max(1, results.length),
             );
             return;
         }
@@ -253,7 +239,10 @@ export function CommandPalette({
                                         item.run();
                                     }}
                                 >
-                                    <span className="command-palette-icon" aria-hidden="true">
+                                    <span
+                                        className="command-palette-icon"
+                                        aria-hidden="true"
+                                    >
                                         <PaletteIcon icon={item.icon} />
                                     </span>
                                     <span className="command-palette-text">
@@ -276,45 +265,4 @@ function PaletteIcon({ icon }: { icon: PaletteItem["icon"] }) {
     if (icon === "settings") return <Settings size={15} />;
     if (icon === "panel") return <PanelRight size={15} />;
     return <MessageSquare size={15} />;
-}
-
-function filterItems(items: PaletteItem[], query: string) {
-    const needle = query.trim().toLowerCase();
-
-    if (!needle) {
-        return [
-            ...items.filter((item) => item.group === "Actions"),
-            ...items.filter((item) => item.group === "Characters").slice(0, maxResultsPerGroup),
-            ...items.filter((item) => item.group === "Chats").slice(0, maxResultsPerGroup),
-        ];
-    }
-
-    const scored = items
-        .map((item) => ({ item, score: scoreItem(item, needle) }))
-        .filter((entry) => entry.score > 0)
-        .sort((a, b) => b.score - a.score);
-
-    const counts: Record<string, number> = {};
-
-    return scored
-        .filter(({ item }) => {
-            counts[item.group] = (counts[item.group] ?? 0) + 1;
-            return counts[item.group] <= maxResultsPerGroup;
-        })
-        .map(({ item }) => item);
-}
-
-function scoreItem(item: PaletteItem, needle: string) {
-    const label = item.label.toLowerCase();
-    const hint = (item.hint ?? "").toLowerCase();
-
-    if (label === needle) return 100;
-    if (label.startsWith(needle)) return 80;
-
-    const wordStart = label.split(/[\s\-–—:·]+/).some((word) => word.startsWith(needle));
-    if (wordStart) return 60;
-    if (label.includes(needle)) return 40;
-    if (hint.includes(needle)) return 20;
-
-    return 0;
 }
