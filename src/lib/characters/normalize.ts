@@ -10,6 +10,7 @@ import {
 } from "../common/normalize";
 
 import { defaultCharacterData } from "./defaults";
+import { normalizeTagList } from "./tag-list";
 import type {
     CharacterBook,
     CharacterBookEntry,
@@ -196,7 +197,7 @@ export function normalizeTavernCardData(
         ),
         alternate_greetings: asStringArray(source.alternate_greetings, repairText),
         ...(characterBook ? { character_book: characterBook } : {}),
-        tags: asStringArray(source.tags, repairText),
+        tags: normalizeTagList(asStringArray(source.tags, repairText)),
         creator: cleanString(source.creator, repairText),
         character_version: cleanString(source.character_version, repairText),
         extensions,

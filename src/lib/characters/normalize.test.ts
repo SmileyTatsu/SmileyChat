@@ -22,6 +22,16 @@ describe("character search summaries", () => {
     });
 });
 
+describe("character tag normalization", () => {
+    test("trims tags and drops empty and case-insensitive duplicate entries", () => {
+        const data = normalizeTavernCardData({
+            ...defaultCharacter.data,
+            tags: [" MHA ", "mha", "", "My   Hero", "Hero", "hero"],
+        });
+        expect(data.tags).toEqual(["MHA", "My Hero", "Hero"]);
+    });
+});
+
 describe("character dialogue colors", () => {
     test("stores a normalized color in the SmileyChat card extension", () => {
         const character = {

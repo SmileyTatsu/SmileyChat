@@ -1,6 +1,11 @@
 import { useCallback, useMemo, useState } from "preact/hooks";
 
 import {
+    collectTagCounts,
+    tagKey,
+    type TagCount,
+} from "#frontend/lib/characters/tag-list";
+import {
     searchCharacters,
     type CharacterSearchOptions,
     type CharacterSearchResult,
@@ -25,12 +30,39 @@ export function useCharacterSearch<T extends SearchableCharacter>({
         filter ?? "all",
     );
 
+    const [selectedTags, setSelectedTags] = useState<string[]>([]);
+
     const results: CharacterSearchResult<T>[] = useMemo(() => {
         return searchCharacters(characters, query, {
             filter: activeFilter,
             maxResults,
+            requiredTags: selectedTags,
         });
-    }, [characters, query, activeFilter, maxResults]);
+    }, [characters, query, activeFilter, maxResults, selectedTags]);
+
+    // Facet counts come from the current results, so adding an unselected tag
+    // yields exactly that many characters. Selected tags always stay listed.
+    const tagCounts: TagCount[] = useMemo(() => {
+        const counts = collectTagCounts(results.map((result) => result.item.tags));
+        const selectedKeys = new Set(selectedTags.map(tagKey));
+        const selected = selectedTags.map((tag) => ({
+            tag,
+            count: counts.find((entry) => tagKey(entry.tag) === tagKey(tag))?.count ?? 0,
+        }));
+
+        return [
+            ...selected,
+            ...counts.filter((entry) => !selectedKeys.has(tagKey(entry.tag))),
+        ];
+    }, [results, selectedTags]);
+
+    const toggleTag = useCallback((tag: string) => {
+        setSelectedTags((current) =>
+            current.some((item) => tagKey(item) === tagKey(tag))
+                ? current.filter((item) => tagKey(item) !== tagKey(tag))
+                : [...current, tag],
+        );
+    }, []);
 
     // A changed result set must never retain an index from the previous query/list.
     const [selection, setSelection] = useState({ results, index: 0 });
@@ -82,6 +114,10 @@ export function useCharacterSearch<T extends SearchableCharacter>({
         setQuery,
         activeFilter,
         setActiveFilter,
+        selectedTags,
+        tagCounts,
+        toggleTag,
+        clearTags: () => setSelectedTags([]),
         activeIndex,
         setActiveIndex,
         results,

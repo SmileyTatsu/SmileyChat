@@ -1,3 +1,5 @@
+import { tagKey } from "./tag-list";
+
 export type MatchRange = [number, number];
 
 export interface SearchableCharacter {
@@ -17,12 +19,17 @@ export interface CharacterSearchResult<
     score: number;
     nameMatches: MatchRange[];
     taglineMatches: MatchRange[];
+    /** Strongest matching tag, kept for callers that show a single badge. */
     matchedTag?: string;
+    /** Every tag matched by the query, best match first. */
+    matchedTags: string[];
 }
 
 export interface CharacterSearchOptions {
     filter?: "all" | "favorites";
     maxResults?: number;
+    /** Tags the character must have (case-insensitive, all of them). */
+    requiredTags?: string[];
 }
 
 export interface HighlightSegment {
@@ -205,25 +212,303 @@ function getAcronymData(normalizedText: string): {
     return { acronym, wordIndices };
 }
 
+export interface ParsedSearchQuery {
+    /** Normalized free-text words. Every word must match some searchable field. */
+    terms: string[];
+    /** Normalized tag filters written as `tag:x`, `#x` or `tag:"two words"`. */
+    tags: string[];
+}
+
+// A quoted phrase (optionally prefixed with tag: or #) or a run without spaces/commas.
+const SEARCH_TOKEN_PATTERN = /(?:tag:|#)?"[^"]*"|[^\s,]+/giu;
+const TAG_PREFIX_PATTERN = /^(?:tag:|#)/i;
+
 /**
- * Searches and ranks a list of characters cleanly and efficiently.
+ * Splits a search box value into words and tag filters. Whitespace and commas
+ * separate words, quotes keep a phrase together, and words match in any order.
+ */
+export function parseSearchQuery(query: string): ParsedSearchQuery {
+    const terms: string[] = [];
+    const tags: string[] = [];
+
+    for (const [token] of query.matchAll(SEARCH_TOKEN_PATTERN)) {
+        const isTag = TAG_PREFIX_PATTERN.test(token);
+        const value = normalizeSearchText(
+            token.replace(TAG_PREFIX_PATTERN, "").replace(/"/g, ""),
+        ).replace(/\s+/g, " ");
+
+        if (!value) continue;
+        (isTag ? tags : terms).push(value);
+    }
+
+    return { terms, tags };
+}
+
+/**
+ * True when every word of the query appears somewhere in the haystack. Tag
+ * filters (`#x`, `tag:x`) count as plain words so the haystack can include tags.
+ */
+export function matchesSearchTerms(haystack: string, query: string): boolean {
+    const { terms, tags } = parseSearchQuery(query);
+    const words = [...terms, ...tags];
+
+    if (!words.length) return true;
+
+    const normalizedHaystack = normalizeSearchText(haystack);
+    return words.every((word) => normalizedHaystack.includes(word));
+}
+
+interface TagEntry {
+    tag: string;
+    normalized: string;
+}
+
+interface TagHit {
+    tag: string;
+    score: number;
+}
+
+interface TermScore {
+    score: number;
+    nameMatches: MatchRange[];
+    taglineMatches: MatchRange[];
+    tagHits: TagHit[];
+}
+
+type SearchText = ReturnType<typeof searchTextWithOffsets>;
+
+function scoreTagText(
+    normalizedTag: string,
+    normalizedTerm: string,
+    allowSubstring: boolean,
+) {
+    if (normalizedTag === normalizedTerm) return 700;
+    if (normalizedTag.startsWith(normalizedTerm)) return 550;
+    return allowSubstring && normalizedTag.includes(normalizedTerm) ? 350 : 0;
+}
+
+function scoreTagFilter(tags: TagEntry[], filter: string): TermScore {
+    const tagHits: TagHit[] = [];
+
+    // A filter is "whole tag", "tag prefix" or "a word of the tag", never mid-word.
+    const wordStart = new RegExp(`(?:^|[\\s_-])${escapeRegex(filter)}`);
+
+    for (const { tag, normalized } of tags) {
+        let score = scoreTagText(normalized, filter, false);
+        if (score === 0 && wordStart.test(normalized)) score = 450;
+        if (score > 0) tagHits.push({ tag, score });
+    }
+
+    return {
+        score: Math.max(0, ...tagHits.map((hit) => hit.score)),
+        nameMatches: [],
+        taglineMatches: [],
+        tagHits,
+    };
+}
+
+/** Scores one word against the name, tagline and tags of a single character. */
+function scoreTerm(
+    name: SearchText,
+    tagline: SearchText,
+    tags: TagEntry[],
+    term: string,
+    allowFuzzy: boolean,
+): TermScore {
+    const normalizedName = name.normalized;
+    const normalizedTagline = tagline.normalized;
+
+    let score = 0;
+    let nameMatches: MatchRange[] = [];
+    let taglineMatches: MatchRange[] = [];
+
+    // 1. Exact name match
+    if (normalizedName === term) {
+        score = 1000;
+        nameMatches = [[0, normalizedName.length]];
+    }
+    // 2. Prefix name match
+    else if (normalizedName.startsWith(term)) {
+        const coverageRatio = term.length / Math.max(1, normalizedName.length);
+        score = 800 + Math.round(coverageRatio * 100);
+        nameMatches = [[0, term.length]];
+    }
+    // 3. Word-boundary name match
+    else {
+        const wordRegex = new RegExp(`(?:^|[\\s_-])${escapeRegex(term)}`, "i");
+        const wordMatch = wordRegex.exec(normalizedName);
+        if (wordMatch) {
+            const matchOffset = wordMatch.index + (wordMatch[0].length - term.length);
+            score = 650 - Math.min(50, matchOffset * 2);
+            nameMatches = [[matchOffset, matchOffset + term.length]];
+        }
+    }
+
+    // 4. Acronym match (e.g. "SM" for "Sailor Moon")
+    if (score === 0 && term.length >= 2) {
+        const { acronym, wordIndices } = getAcronymData(normalizedName);
+        const acronymIndex = acronym.indexOf(term);
+        if (acronymIndex !== -1) {
+            score = 500;
+            nameMatches = [];
+            for (let i = 0; i < term.length; i++) {
+                const wordIdx = wordIndices[acronymIndex + i];
+                if (wordIdx !== undefined) {
+                    nameMatches.push([wordIdx, wordIdx + 1]);
+                }
+            }
+        }
+    }
+
+    // 5. Substring match in name
+    if (score === 0) {
+        const subIndex = normalizedName.indexOf(term);
+        if (subIndex !== -1) {
+            score = 400 - Math.min(100, subIndex * 5);
+            nameMatches = [[subIndex, subIndex + term.length]];
+        }
+    }
+
+    // 6. Fuzzy subsequence match in name (only when nothing matched without it)
+    if (score === 0 && allowFuzzy) {
+        const fuzzyIndices = findFuzzyMatch(normalizedName, term);
+        if (fuzzyIndices) {
+            const totalSpan = fuzzyIndices[fuzzyIndices.length - 1] - fuzzyIndices[0] + 1;
+            const penalty = (totalSpan - term.length) * 8 + fuzzyIndices[0] * 3;
+            score = Math.max(180, 280 - penalty);
+            nameMatches = indicesToRanges(fuzzyIndices);
+        }
+    }
+
+    // 7. Tagline matches
+    if (normalizedTagline) {
+        const tagSubIndex = normalizedTagline.indexOf(term);
+        if (tagSubIndex !== -1) {
+            const tagScore = 150 - Math.min(50, tagSubIndex * 2);
+            taglineMatches = [[tagSubIndex, tagSubIndex + term.length]];
+            if (score > 0) {
+                score += 50; // Boost if matched both name and tagline
+            } else {
+                score = tagScore;
+            }
+        }
+    }
+
+    // 8. Tags
+    const tagHits: TagHit[] = [];
+    for (const { tag, normalized } of tags) {
+        const tagScore = scoreTagText(normalized, term, true);
+        if (tagScore > 0) tagHits.push({ tag, score: tagScore });
+    }
+    const bestTagScore = Math.max(0, ...tagHits.map((hit) => hit.score));
+    if (bestTagScore > 0) {
+        // A word found in the name/tagline and in a tag is a stronger match.
+        score = score > 0 ? Math.max(score, bestTagScore) + 40 : bestTagScore;
+    }
+
+    return { score, nameMatches, taglineMatches, tagHits };
+}
+
+function runSearch<T extends SearchableCharacter>(
+    candidates: T[],
+    parsed: ParsedSearchQuery,
+    allowFuzzy: boolean,
+): CharacterSearchResult<T>[] {
+    const results: CharacterSearchResult<T>[] = [];
+
+    for (const item of candidates) {
+        const nameText = searchTextWithOffsets(item.name ?? "");
+        const taglineText = searchTextWithOffsets(item.tagline ?? "");
+        const tagEntries: TagEntry[] = Array.isArray(item.tags)
+            ? item.tags.map((tag) => ({ tag, normalized: normalizeSearchText(tag) }))
+            : [];
+
+        let score = 0;
+        const nameMatches: MatchRange[] = [];
+        const taglineMatches: MatchRange[] = [];
+        const tagScores = new Map<string, number>();
+        let matchesEveryWord = true;
+
+        const parts = [
+            ...parsed.terms.map((term) =>
+                scoreTerm(nameText, taglineText, tagEntries, term, allowFuzzy),
+            ),
+            ...parsed.tags.map((filter) => scoreTagFilter(tagEntries, filter)),
+        ];
+
+        for (const part of parts) {
+            if (part.score <= 0) {
+                matchesEveryWord = false;
+                break;
+            }
+            score += part.score;
+            nameMatches.push(...part.nameMatches);
+            taglineMatches.push(...part.taglineMatches);
+            for (const hit of part.tagHits) {
+                tagScores.set(hit.tag, Math.max(tagScores.get(hit.tag) ?? 0, hit.score));
+            }
+        }
+
+        if (!matchesEveryWord || score <= 0) continue;
+
+        if (item.isFavorite) {
+            score += 30;
+        }
+        if (item.updatedAt) {
+            const timestamp = new Date(item.updatedAt).getTime();
+            if (!Number.isNaN(timestamp)) {
+                score += Math.min(10, Math.max(0, timestamp / 1e13));
+            }
+        }
+
+        const matchedTags = [...tagScores.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .map(([tag]) => tag);
+
+        results.push({
+            item,
+            score,
+            nameMatches: nameText.originalRanges(nameMatches),
+            taglineMatches: taglineText.originalRanges(taglineMatches),
+            matchedTags,
+            ...(matchedTags.length ? { matchedTag: matchedTags[0] } : {}),
+        });
+    }
+
+    return results;
+}
+
+/**
+ * Searches and ranks a list of characters. Words match in any order across the
+ * name, tagline and tags; `tag:x` / `#x` filter by tag. Fuzzy matching only runs
+ * when nothing matched without it, so it fixes typos without adding noise.
  */
 export function searchCharacters<T extends SearchableCharacter>(
     characters: T[],
     query: string,
     options: CharacterSearchOptions = {},
 ): CharacterSearchResult<T>[] {
-    const { filter = "all", maxResults } = options;
-    const normalizedQuery = normalizeSearchText(query);
+    const { filter = "all", maxResults, requiredTags = [] } = options;
+    const parsed = parseSearchQuery(query);
+    const requiredKeys = requiredTags.map(tagKey);
 
-    // Filter by options if needed
-    const candidateList =
+    let candidateList =
         filter === "favorites"
             ? characters.filter((character) => Boolean(character.isFavorite))
             : characters;
 
-    // Fast path: Empty query returns sorted candidate list
-    if (!normalizedQuery) {
+    if (requiredKeys.length) {
+        candidateList = candidateList.filter((character) => {
+            const keys = new Set((character.tags ?? []).map(tagKey));
+            return requiredKeys.every((key) => keys.has(key));
+        });
+    }
+
+    const limit = <R>(list: R[]) =>
+        maxResults === undefined ? list : list.slice(0, Math.max(0, maxResults));
+
+    // Fast path: no words or tag filters returns the sorted candidate list
+    if (!parsed.terms.length && !parsed.tags.length) {
         const results: CharacterSearchResult<T>[] = candidateList.map((item) => {
             let score = 100;
             if (item.isFavorite) score += 50;
@@ -238,150 +523,17 @@ export function searchCharacters<T extends SearchableCharacter>(
                 score,
                 nameMatches: [],
                 taglineMatches: [],
+                matchedTags: [],
             };
         });
 
         results.sort((a, b) => b.score - a.score);
-        return maxResults === undefined
-            ? results
-            : results.slice(0, Math.max(0, maxResults));
+        return limit(results);
     }
 
-    const results: CharacterSearchResult<T>[] = [];
-
-    for (const item of candidateList) {
-        const name = item.name ?? "";
-        const nameText = searchTextWithOffsets(name);
-        const normalizedName = nameText.normalized;
-        const tagline = item.tagline ?? "";
-        const taglineText = searchTextWithOffsets(tagline);
-        const normalizedTagline = taglineText.normalized;
-
-        let score = 0;
-        let nameMatches: MatchRange[] = [];
-        let taglineMatches: MatchRange[] = [];
-
-        // 1. Exact name match
-        if (normalizedName === normalizedQuery) {
-            score = 1000;
-            nameMatches = [[0, normalizedName.length]];
-        }
-        // 2. Prefix name match
-        else if (normalizedName.startsWith(normalizedQuery)) {
-            const coverageRatio =
-                normalizedQuery.length / Math.max(1, normalizedName.length);
-            score = 800 + Math.round(coverageRatio * 100);
-            nameMatches = [[0, normalizedQuery.length]];
-        }
-        // 3. Word-boundary name match
-        else {
-            const wordRegex = new RegExp(
-                `(?:^|[\\s_-])${escapeRegex(normalizedQuery)}`,
-                "i",
-            );
-            const wordMatch = wordRegex.exec(normalizedName);
-            if (wordMatch) {
-                const matchOffset =
-                    wordMatch.index + (wordMatch[0].length - normalizedQuery.length);
-                score = 650 - Math.min(50, matchOffset * 2);
-                nameMatches = [[matchOffset, matchOffset + normalizedQuery.length]];
-            }
-        }
-
-        // 4. Acronym match (e.g. "SM" for "Sailor Moon")
-        if (score === 0 && normalizedQuery.length >= 2) {
-            const { acronym, wordIndices } = getAcronymData(normalizedName);
-            const acronymIndex = acronym.indexOf(normalizedQuery);
-            if (acronymIndex !== -1) {
-                score = 500;
-                nameMatches = [];
-                for (let i = 0; i < normalizedQuery.length; i++) {
-                    const wordIdx = wordIndices[acronymIndex + i];
-                    if (wordIdx !== undefined) {
-                        nameMatches.push([wordIdx, wordIdx + 1]);
-                    }
-                }
-            }
-        }
-
-        // 5. Substring match in name
-        if (score === 0) {
-            const subIndex = normalizedName.indexOf(normalizedQuery);
-            if (subIndex !== -1) {
-                score = 400 - Math.min(100, subIndex * 5);
-                nameMatches = [[subIndex, subIndex + normalizedQuery.length]];
-            }
-        }
-
-        // 6. Fuzzy subsequence match in name
-        if (score === 0) {
-            const fuzzyIndices = findFuzzyMatch(normalizedName, normalizedQuery);
-            if (fuzzyIndices) {
-                const totalSpan =
-                    fuzzyIndices[fuzzyIndices.length - 1] - fuzzyIndices[0] + 1;
-                const penalty =
-                    (totalSpan - normalizedQuery.length) * 8 + fuzzyIndices[0] * 3;
-                score = Math.max(180, 280 - penalty);
-                nameMatches = indicesToRanges(fuzzyIndices);
-            }
-        }
-
-        // 7. Check tagline matches
-        if (normalizedTagline) {
-            const tagSubIndex = normalizedTagline.indexOf(normalizedQuery);
-            if (tagSubIndex !== -1) {
-                const tagScore = 150 - Math.min(50, tagSubIndex * 2);
-                taglineMatches = [[tagSubIndex, tagSubIndex + normalizedQuery.length]];
-                if (score > 0) {
-                    score += 50; // Boost if matched both name and tagline
-                } else {
-                    score = tagScore;
-                }
-            }
-        }
-
-        // 8. Check tags array if present
-        let matchedTag: string | undefined;
-        let bestTagScore = 0;
-        if (Array.isArray(item.tags) && item.tags.length > 0) {
-            for (const tag of item.tags) {
-                const normalizedTag = normalizeSearchText(tag);
-                const tagScore =
-                    normalizedTag === normalizedQuery
-                        ? 700
-                        : normalizedTag.startsWith(normalizedQuery)
-                          ? 550
-                          : normalizedTag.includes(normalizedQuery)
-                            ? 350
-                            : 0;
-                if (tagScore > bestTagScore) {
-                    bestTagScore = tagScore;
-                    matchedTag = tag;
-                }
-            }
-            score = Math.max(score, bestTagScore);
-        }
-
-        // Apply bonuses if we have a valid match
-        if (score > 0) {
-            if (item.isFavorite) {
-                score += 30;
-            }
-            if (item.updatedAt) {
-                const timestamp = new Date(item.updatedAt).getTime();
-                if (!Number.isNaN(timestamp)) {
-                    score += Math.min(10, Math.max(0, timestamp / 1e13));
-                }
-            }
-
-            results.push({
-                item,
-                score,
-                nameMatches: nameText.originalRanges(nameMatches),
-                taglineMatches: taglineText.originalRanges(taglineMatches),
-                ...(matchedTag ? { matchedTag } : {}),
-            });
-        }
+    let results = runSearch(candidateList, parsed, false);
+    if (!results.length && parsed.terms.length) {
+        results = runSearch(candidateList, parsed, true);
     }
 
     // Sort highest score first; ties broken by name ascending
@@ -390,7 +542,7 @@ export function searchCharacters<T extends SearchableCharacter>(
         return a.item.name.localeCompare(b.item.name);
     });
 
-    return maxResults === undefined ? results : results.slice(0, Math.max(0, maxResults));
+    return limit(results);
 }
 
 function escapeRegex(text: string): string {
