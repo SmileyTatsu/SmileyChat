@@ -23,6 +23,11 @@ import type {
     ToolDefinition,
 } from "../connections/types";
 import type { InstructTemplateId } from "../instruct";
+import type {
+    PluginCapabilityProvision,
+    PluginCapabilityRequirement,
+} from "./capabilities";
+import type { PluginServicesApi } from "./service-types";
 import type { LorebookCollection } from "../lorebooks/types";
 import type { MessageFormattingOptions } from "../message-formatting/quote-highlighting";
 import type { AppPreferences } from "../preferences/types";
@@ -111,6 +116,17 @@ export type PluginManifest = {
      */
     serverStatus?: PluginServerStatus;
     permissions?: string[];
+    /**
+     * Capabilities this plugin registers through `api.services.provide`, such as
+     * `{ id: "embeddings", version: 1 }`. `plugin.json` also accepts `"embeddings@1"`.
+     */
+    provides?: PluginCapabilityProvision[];
+    /**
+     * Capabilities this plugin reads through `api.services.use`. A requirement is
+     * hard unless `optional` is true: a plugin with an unmet hard requirement
+     * cannot be enabled. `plugin.json` also accepts `"embeddings@1"` (hard).
+     */
+    requires?: PluginCapabilityRequirement[];
     /**
      * Version of the plugin API contract the plugin was built against. Missing
      * means the original contract (`PLUGIN_API_VERSION` 1).
@@ -769,6 +785,7 @@ export type SmileyPluginApi = {
     };
     actions: PluginActionsApi;
     model: PluginModelApi;
+    services: PluginServicesApi;
     network: PluginNetworkApi;
     logger: PluginLoggerApi;
     ui: {

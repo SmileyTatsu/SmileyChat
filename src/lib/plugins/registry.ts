@@ -12,6 +12,7 @@ import { formatCustomInstructPrompt, formatInstructPrompt } from "../instruct";
 import { messageContentToText } from "../connections/images";
 import { estimateChatGenerationMessages } from "../prompt/token-estimator";
 import { requireDeclaredPluginPermission } from "./permissions";
+import { createServicesApi, releasePluginServices } from "./services";
 import type {
     ChatInputMiddleware,
     MessageUpdateMiddleware,
@@ -402,6 +403,7 @@ export function deactivatePlugin(pluginId: string) {
         pluginDisposers.delete(pluginId);
     }
 
+    releasePluginServices(pluginId);
     removeOwnedItems(settingsPanels, pluginId);
     removeOwnedItems(sidebarPanels, pluginId);
     removeOwnedItems(chatDetailsSections, pluginId);
@@ -854,6 +856,7 @@ export function createPluginApi(
     pluginStorages.set(manifest.id, storage);
     return {
         plugin: manifest,
+        services: createServicesApi(manifest),
         state: {
             getSnapshot() {
                 requireDeclaredPluginPermission(manifest, "state:read");

@@ -116,3 +116,30 @@ test("the app version is a valid version string", () => {
         pluginCompatibilityError({ id: "self", minAppVersion: APP_VERSION }, APP_VERSION),
     ).toBeUndefined();
 });
+
+test("malformed capability declarations are rejected like a bad version", () => {
+    const result = checkPluginCompatibility(
+        { id: "bad", name: "Bad Plugin", requires: [{ capability: "sql" }] },
+        APP,
+    );
+
+    expect(result.compatible).toBe(false);
+
+    if (!result.compatible) {
+        expect(result.reason).toContain("Bad Plugin declares invalid capabilities");
+        expect(result.reason).toContain("namespaced");
+    }
+});
+
+test("valid capability declarations are compatible", () => {
+    expect(
+        checkPluginCompatibility(
+            {
+                id: "ok",
+                provides: ["embeddings@1"],
+                requires: [{ capability: "acme.sql", optional: true }],
+            },
+            APP,
+        ),
+    ).toEqual({ compatible: true });
+});

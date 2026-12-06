@@ -14,6 +14,7 @@
  * the Extension Store (disables Install with the reason).
  */
 
+import { capabilityDeclarationError } from "./capabilities";
 import type { PluginManifest } from "./types";
 import { PLUGIN_API_VERSION } from "./types";
 import { compareVersions, isValidVersion } from "./version";
@@ -27,6 +28,9 @@ export type PluginCompatibilityInput = {
     source?: PluginManifest["source"];
     apiVersion?: unknown;
     minAppVersion?: unknown;
+    /** Raw `provides` / `requires`; malformed declarations stop the plugin like a bad version. */
+    provides?: unknown;
+    requires?: unknown;
 };
 
 export type PluginCompatibility =
@@ -81,6 +85,15 @@ export function checkPluginCompatibility(
                 reason: `${label} needs SmileyChat ${minAppVersion} or newer. This is SmileyChat ${appVersion}.`,
             };
         }
+    }
+
+    const declarationError = capabilityDeclarationError(
+        { id: plugin.id, name: plugin.name },
+        { provides: plugin.provides, requires: plugin.requires },
+    );
+
+    if (declarationError) {
+        return { compatible: false, reason: declarationError };
     }
 
     return { compatible: true };
