@@ -111,6 +111,12 @@ export type EmbeddingsInfo = {
     dimensions?: number;
     /** Longest single text the provider accepts, in characters, when known. */
     maxInputChars?: number;
+    /**
+     * `true` when the texts you pass leave this device (an API endpoint). Consumers
+     * should then be careful with bulk or automatic use, since it can cost money
+     * and shares the user's text. Absent or `false` means it stays local.
+     */
+    remote?: boolean;
 };
 
 export type EmbeddingsEmbedOptions = {

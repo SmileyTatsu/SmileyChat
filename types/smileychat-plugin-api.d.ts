@@ -1246,6 +1246,13 @@ export type ProvideServiceOptions = {
 	status?: ServiceStatus;
 };
 export type EmbeddingsRole = "document" | "query";
+export type EmbeddingsErrorCode = "auth" | "unreachable" | "not-found" | "rate-limit" | "server" | "bad-response" | "timeout" | "aborted" | "too-long" | "not-ready" | "not-installed";
+/** What `embed` throws: an `Error` that also carries a code and a user-facing hint. */
+export type EmbeddingsError = Error & {
+	code: EmbeddingsErrorCode;
+	/** What the user can do about it. */
+	hint: string;
+};
 export type EmbeddingsInfo = {
 	/**
 	 * Identity of the vector space. Vectors from different `modelId`s must never
@@ -1265,6 +1272,12 @@ export type EmbeddingsInfo = {
 	dimensions?: number;
 	/** Longest single text the provider accepts, in characters, when known. */
 	maxInputChars?: number;
+	/**
+	 * `true` when the texts you pass leave this device (an API endpoint). Consumers
+	 * should then be careful with bulk or automatic use, since it can cost money
+	 * and shares the user's text. Absent or `false` means it stays local.
+	 */
+	remote?: boolean;
 };
 export type EmbeddingsEmbedOptions = {
 	/**

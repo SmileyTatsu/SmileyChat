@@ -28,6 +28,17 @@ import type {
     PluginCapabilityRequirement,
 } from "./capabilities";
 import type { PluginServicesApi } from "./service-types";
+
+export type {
+    EmbeddingsError,
+    EmbeddingsErrorCode,
+    EmbeddingsInfo,
+    EmbeddingsService,
+    ServiceHandle,
+    ServiceHandleStatus,
+    ServiceProvision,
+    ServiceStatus,
+} from "./service-types";
 import type { LorebookCollection } from "../lorebooks/types";
 import type { MessageFormattingOptions } from "../message-formatting/quote-highlighting";
 import type { AppPreferences } from "../preferences/types";
