@@ -1,7 +1,9 @@
 import { Sparkles, Star, Users, X } from "lucide-preact";
-import { useEffect, useId, useRef } from "preact/hooks";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 
 import type { SearchableCharacter } from "#frontend/lib/characters/character-search";
+import { tagKey } from "#frontend/lib/characters/tag-list";
+import { cn } from "#frontend/lib/common/style";
 
 import { CharacterSearchInput } from "./character-search-input";
 import { CharacterSearchItem } from "./character-search-item";
@@ -25,12 +27,19 @@ export function CharacterSearchPanel<T extends SearchableCharacter>({
     const inputRef = useRef<HTMLInputElement>(null);
     const listRef = useRef<HTMLDivElement>(null);
     const listId = useId();
+    const tagChipsRef = useRef<HTMLDivElement>(null);
+    const [tagsExpanded, setTagsExpanded] = useState(false);
+    const [tagsOverflow, setTagsOverflow] = useState(false);
 
     const {
         query,
         setQuery,
         activeFilter,
         setActiveFilter,
+        selectedTags,
+        tagCounts,
+        toggleTag,
+        clearTags,
         activeIndex,
         results,
         handleKeyDown,
@@ -65,6 +74,37 @@ export function CharacterSearchPanel<T extends SearchableCharacter>({
     };
 
     const hasFavorites = characters.some((c) => c.isFavorite);
+    const hasSelectedTags = selectedTags.length > 0;
+    const hasQuery = query.trim().length > 0;
+    const selectedTagKeys = new Set(selectedTags.map((tag) => tagKey(tag)));
+
+    // Collapsed, the chips clip to one row; the toggle only shows when some wrap out.
+    useLayoutEffect(() => {
+        const element = tagChipsRef.current;
+        if (!element || tagsExpanded) return undefined;
+
+        const measure = () =>
+            setTagsOverflow(element.scrollHeight > element.clientHeight + 1);
+        measure();
+
+        if (typeof ResizeObserver === "undefined") return undefined;
+        const observer = new ResizeObserver(measure);
+        observer.observe(element);
+        return () => observer.disconnect();
+    }, [tagCounts, tagsExpanded]);
+
+    const handleClearFilters = () => {
+        clearTags();
+        setQuery("");
+        setActiveFilter("all");
+        inputRef.current?.focus();
+    };
+
+    const emptyMessage = hasSelectedTags
+        ? "No characters match these filters"
+        : hasQuery
+          ? `No characters found for "${query}"`
+          : "No characters found";
 
     return (
         <div
@@ -113,7 +153,7 @@ export function CharacterSearchPanel<T extends SearchableCharacter>({
                     }
                     value={query}
                     onChange={setQuery}
-                    placeholder="Search name, tagline, tags..."
+                    placeholder="Search name or #tag..."
                     resultCount={results.length}
                     onKeyDown={(event) =>
                         handleKeyDown(event, {
@@ -155,6 +195,55 @@ export function CharacterSearchPanel<T extends SearchableCharacter>({
                 </div>
             )}
 
+            {tagCounts.length > 0 && (
+                <div
+                    className="character-search-tag-filter"
+                    role="group"
+                    aria-label="Filter by tag"
+                >
+                    <div
+                        ref={tagChipsRef}
+                        className={cn(
+                            "character-search-tag-chips",
+                            tagsExpanded && "expanded",
+                        )}
+                    >
+                        {tagCounts.map((entry) => (
+                            <button
+                                key={entry.tag}
+                                type="button"
+                                className="character-search-tag-chip"
+                                aria-pressed={selectedTagKeys.has(tagKey(entry.tag))}
+                                title={`Filter by tag: ${entry.tag}`}
+                                onClick={() => toggleTag(entry.tag)}
+                                // A clipped chip reached with Tab must become visible;
+                                // a mouse click focuses it too, so only expand for keyboard focus.
+                                onFocus={(event) => {
+                                    if (event.currentTarget.matches(":focus-visible")) {
+                                        setTagsExpanded(true);
+                                    }
+                                }}
+                            >
+                                <span>{entry.tag}</span>
+                                <span className="character-search-tag-chip-count">
+                                    {entry.count}
+                                </span>
+                            </button>
+                        ))}
+                    </div>
+                    {(tagsOverflow || tagsExpanded) && (
+                        <button
+                            type="button"
+                            className="character-search-tag-toggle"
+                            aria-expanded={tagsExpanded}
+                            onClick={() => setTagsExpanded((expanded) => !expanded)}
+                        >
+                            {tagsExpanded ? "Less" : "More"}
+                        </button>
+                    )}
+                </div>
+            )}
+
             <div
                 className="character-search-list"
                 ref={listRef}
@@ -175,19 +264,30 @@ export function CharacterSearchPanel<T extends SearchableCharacter>({
                     ))
                 ) : (
                     <div className="character-search-empty">
-                        <p>No characters found for "{query}"</p>
-                        {onCreateCharacter && (
-                            <button
-                                type="button"
-                                className="character-search-empty-create"
-                                onClick={() => {
-                                    onCreateCharacter();
-                                    onClose();
-                                }}
-                            >
-                                Create new character
-                            </button>
-                        )}
+                        <p>{emptyMessage}</p>
+                        <div className="character-search-empty-actions">
+                            {(hasSelectedTags || hasQuery) && (
+                                <button
+                                    type="button"
+                                    className="character-search-empty-clear"
+                                    onClick={handleClearFilters}
+                                >
+                                    Clear filters
+                                </button>
+                            )}
+                            {onCreateCharacter && (
+                                <button
+                                    type="button"
+                                    className="character-search-empty-create"
+                                    onClick={() => {
+                                        onCreateCharacter();
+                                        onClose();
+                                    }}
+                                >
+                                    Create new character
+                                </button>
+                            )}
+                        </div>
                     </div>
                 )}
             </div>

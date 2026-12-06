@@ -1,4 +1,4 @@
-import { MessageSquare, Star, Tag } from "lucide-preact";
+import { MessageSquare, Star } from "lucide-preact";
 
 import { characterInitialAvatar } from "#frontend/lib/characters/avatar";
 import type {
@@ -7,6 +7,9 @@ import type {
 } from "#frontend/lib/characters/character-search";
 
 import { CharacterHighlight } from "./character-highlight";
+
+/** Badges shown under the tagline before the rest collapse into a "+N" chip. */
+const MATCH_TAG_BADGE_LIMIT = 3;
 
 export type CharacterSearchItemProps<T extends SearchableCharacter> = {
     result: CharacterSearchResult<T>;
@@ -25,7 +28,9 @@ export function CharacterSearchItem<T extends SearchableCharacter>({
     status,
     onSelect,
 }: CharacterSearchItemProps<T>) {
-    const { item, nameMatches, taglineMatches } = result;
+    const { item, nameMatches, taglineMatches, matchedTags } = result;
+    const visibleMatchedTags = matchedTags.slice(0, MATCH_TAG_BADGE_LIMIT);
+    const hiddenMatchedTagCount = matchedTags.length - visibleMatchedTags.length;
     const avatarUrl = item.avatar?.path || characterInitialAvatar(item.name);
 
     return (
@@ -66,21 +71,34 @@ export function CharacterSearchItem<T extends SearchableCharacter>({
                             <Star size={12} fill="currentColor" />
                         </span>
                     )}
-                    {result.matchedTag && (
-                        <span
-                            className="character-search-tag-badge"
-                            title={`Matched tag: ${result.matchedTag}`}
-                        >
-                            <Tag size={10} />
-                            <span>{result.matchedTag}</span>
-                        </span>
-                    )}
                 </div>
 
                 {item.tagline && (
                     <p className="character-search-tagline">
                         <CharacterHighlight text={item.tagline} ranges={taglineMatches} />
                     </p>
+                )}
+
+                {matchedTags.length > 0 && (
+                    <span
+                        className="character-search-match-tags"
+                        title={`Matched tags: ${matchedTags.join(", ")}`}
+                    >
+                        {visibleMatchedTags.map((tag) => (
+                            <span
+                                key={tag}
+                                className="character-search-tag-badge"
+                                title={tag}
+                            >
+                                <span>{tag}</span>
+                            </span>
+                        ))}
+                        {hiddenMatchedTagCount > 0 && (
+                            <span className="character-search-tag-badge character-search-match-more">
+                                +{hiddenMatchedTagCount}
+                            </span>
+                        )}
+                    </span>
                 )}
             </div>
 

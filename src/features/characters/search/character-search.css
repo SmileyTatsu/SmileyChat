@@ -155,7 +155,8 @@
     border-color: rgba(255, 255, 255, 0.15);
 }
 
-.character-search-pill.active {
+.character-search-pill.active,
+.character-search-tag-chip[aria-pressed="true"] {
     background: rgba(88, 101, 242, 0.2);
     border-color: rgba(88, 101, 242, 0.5);
     color: #c7d2fe;
@@ -258,7 +259,8 @@
     flex-shrink: 0;
 }
 
-.character-search-tag-badge {
+.character-search-tag-badge,
+.character-search-tag-chip {
     min-width: 0;
     max-width: 45%;
     display: inline-flex;
@@ -275,10 +277,115 @@
     flex-shrink: 0;
 }
 
-.character-search-tag-badge span {
+.character-search-tag-badge span,
+.character-search-tag-chip span {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+/* Tag filter row: same left edge as the filter pills, wraps like the list. */
+.character-search-tag-filter {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    min-width: 0;
+}
+
+.character-search-tag-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 auto;
+    min-width: 0;
+    padding-right: 2px;
+}
+
+/* Collapsed: one chip row; chips that wrap out of it are clipped. */
+.character-search-tag-chips:not(.expanded) {
+    max-height: 24px;
+    overflow: hidden;
+}
+
+/* Expanded: 3 chip rows (24px each) + 2 row gaps of 6px. */
+.character-search-tag-chips.expanded {
+    max-height: 84px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+}
+
+.character-search-tag-chip {
+    height: 24px;
+    max-width: 132px;
+    padding: 0 8px;
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+        background-color 0.15s ease,
+        border-color 0.15s ease,
+        color 0.15s ease;
+}
+
+.character-search-tag-chip:hover:not([aria-pressed="true"]) {
+    background: rgba(126, 160, 255, 0.24);
+    border-color: rgba(126, 160, 255, 0.45);
+    color: #c7d2fe;
+}
+
+.character-search-tag-chip .character-search-tag-chip-count {
+    flex: 0 0 auto;
+    overflow: visible;
+    text-overflow: clip;
+    color: inherit;
+    font-weight: 500;
+    opacity: 0.65;
+}
+
+.character-search-tag-toggle {
+    flex: 0 0 auto;
+    height: 24px;
+    padding: 0 6px;
+    border: 1px solid transparent;
+    border-radius: 12px;
+    background: transparent;
+    color: #9ca3af;
+    font-size: 0.72rem;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+        background-color 0.15s ease,
+        color 0.15s ease;
+}
+
+.character-search-tag-toggle:hover {
+    background: rgba(255, 255, 255, 0.07);
+    color: #ffffff;
+}
+
+.character-search-match-tags {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+}
+
+.character-search-match-tags .character-search-tag-badge {
+    flex: 0 1 auto;
+    max-width: 88px;
+}
+
+.character-search-match-tags .character-search-match-more {
+    flex: 0 0 auto;
+    background: rgba(255, 255, 255, 0.05);
+    border-color: rgba(255, 255, 255, 0.1);
+    color: #9ca3af;
 }
 
 .character-search-panel button:focus-visible,
@@ -354,6 +461,35 @@
     color: #ffffff;
 }
 
+.character-search-empty-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+}
+
+.character-search-empty-clear {
+    padding: 6px 14px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    background: transparent;
+    color: #d1d5db;
+    font-size: 0.8rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+        background-color 0.15s ease,
+        border-color 0.15s ease,
+        color 0.15s ease;
+}
+
+.character-search-empty-clear:hover {
+    background: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.24);
+    color: #ffffff;
+}
+
 .character-search-footer {
     display: flex;
     align-items: center;
@@ -380,4 +516,27 @@
     font-family: inherit;
     font-size: 0.7rem;
     color: #9ca3af;
+}
+
+/* Keep chips and toggles visually compact while giving them a 40px tap area. */
+@media (max-width: 640px) {
+    .character-search-tag-chip,
+    .character-search-tag-toggle,
+    .character-search-empty-clear,
+    .character-search-empty-create {
+        position: relative;
+    }
+
+    .character-search-tag-chip::after,
+    .character-search-tag-toggle::after,
+    .character-search-empty-clear::after,
+    .character-search-empty-create::after {
+        content: "";
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: 50%;
+        height: 40px;
+        transform: translateY(-50%);
+    }
 }
