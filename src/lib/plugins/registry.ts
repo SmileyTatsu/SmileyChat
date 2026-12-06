@@ -97,6 +97,8 @@ const connectionProviders = new Map<string, Owned<PluginConnectionProvider>>();
 const pluginTools = new Map<string, Owned<PluginTool>>();
 const composerCommands = new Map<string, Owned<PluginComposerCommand>>();
 const enabledPlugins = new Map<string, boolean>();
+/** Every manifest the app has seen, so capability checks know the whole graph. */
+const knownPluginManifests = new Map<string, PluginManifest>();
 const listeners = new Set<Listener>();
 const snapshotListeners = new Set<OwnedSnapshotListener>();
 const eventListeners = new Map<string, Set<OwnedEventListener>>();
@@ -349,6 +351,7 @@ export function emitAppDataChanged(type: PluginAppDataChangedEvent["type"]) {
 
 export function initializePluginEnabledStates(manifests: PluginManifest[]) {
     for (const manifest of manifests) {
+        knownPluginManifests.set(manifest.id, manifest);
         enabledPlugins.set(manifest.id, manifest.enabled !== false);
     }
 
@@ -364,7 +367,22 @@ export function isPluginEnabled(pluginId: string) {
     return enabledPlugins.get(pluginId) !== false;
 }
 
+/**
+ * Every known manifest with the plugin's live enabled state.
+ *
+ * Capability checks (activation order, the single-plugin activation guard, the
+ * Options cards) need the declarations of plugins that are currently off or
+ * failed to load, which `getLoadedPlugins` cannot answer.
+ */
+export function getKnownPluginManifests(): PluginManifest[] {
+    return [...knownPluginManifests.values()].map((manifest) => ({
+        ...manifest,
+        enabled: isPluginEnabled(manifest.id),
+    }));
+}
+
 export function recordLoadedPlugin(plugin: LoadedPlugin) {
+    knownPluginManifests.set(plugin.manifest.id, plugin.manifest);
     const index = loadedPlugins.findIndex(
         (item) => item.manifest.id === plugin.manifest.id,
     );
