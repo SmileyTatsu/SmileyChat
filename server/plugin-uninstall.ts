@@ -9,7 +9,9 @@ import { pluginsDir } from "./paths";
 import { clearPluginGrants } from "./plugin-grants";
 import { stopPluginServer } from "./plugin-server-runtime";
 import {
+    disablePluginsForCascade,
     isSafeChild,
+    pluginDependents,
     readPluginInstallMetadata,
     readPluginManifests,
     safeSegment,
@@ -78,6 +80,12 @@ export async function uninstallPlugin(
     // release its module copy before anything is removed.
     await stopPluginServer(pluginId);
 
+    // Removing a provider strands its dependents. They are disabled — never
+    // uninstalled — before the plugin they need disappears, so no enabled
+    // plugin is left requiring something that is no longer there.
+    const dependents = await pluginDependents(pluginId, pluginsRoot);
+    const cascadeDisabled = await disablePluginsForCascade(dependents, { pluginsRoot });
+
     // Stop discovery before touching anything else. A failure later can leave
     // files behind, but never a plugin the app still lists or loads.
     await removeEntry(join(pluginRoot, "plugin.json"), false);
@@ -142,7 +150,8 @@ export async function uninstallPlugin(
         ok: true,
         pluginId,
         deleteData,
-        plugins: await readPluginManifests(),
+        cascadeDisabled,
+        plugins: await readPluginManifests(pluginsRoot),
     });
 }
 

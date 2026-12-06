@@ -158,7 +158,35 @@ test("reinstalling after uninstall restores the preserved data", async () => {
     ]);
 });
 
-function pluginZip(version: string) {
+test("uninstalling a provider disables its dependents instead of removing them", async () => {
+    const pluginsRoot = await tempRoot();
+
+    await installNamedPlugin(pluginsRoot, "embedding-provider", {
+        provides: ["embeddings@1"],
+    });
+    await installNamedPlugin(pluginsRoot, "embedding-user", {
+        requires: ["embeddings@1"],
+    });
+
+    const response = await uninstallPlugin("embedding-provider", { pluginsRoot });
+    const body = await response.json();
+
+    expect(body.ok).toBe(true);
+    expect(body.cascadeDisabled).toEqual(["embedding-user"]);
+    expect(
+        await Bun.file(join(pluginsRoot, "embedding-provider", "plugin.json")).exists(),
+    ).toBe(false);
+
+    // The dependent keeps its code and data; only its enable state changed.
+    expect(
+        await Bun.file(join(pluginsRoot, "embedding-user", "plugin.json")).json(),
+    ).toMatchObject({ id: "embedding-user", enabled: false });
+    expect(
+        await Bun.file(join(pluginsRoot, "embedding-user", "dist", "index.js")).exists(),
+    ).toBe(true);
+});
+
+function pluginZip(version: string, manifest: Record<string, unknown> = {}) {
     const zip = new AdmZip();
 
     zip.addFile(
@@ -170,12 +198,61 @@ function pluginZip(version: string) {
                 version,
                 main: "dist/index.js",
                 category: "tools",
+                ...manifest,
             }),
         ),
     );
     zip.addFile("dist/index.js", Buffer.from("export function activate() {}"));
 
     return zip.toBuffer();
+}
+
+function namedPluginZip(pluginId: string, manifest: Record<string, unknown> = {}) {
+    const zip = new AdmZip();
+
+    zip.addFile(
+        "plugin.json",
+        Buffer.from(
+            JSON.stringify({
+                id: pluginId,
+                name: pluginId,
+                version: "1.0.0",
+                main: "dist/index.js",
+                category: "tools",
+                ...manifest,
+            }),
+        ),
+    );
+    zip.addFile("dist/index.js", Buffer.from("export function activate() {}"));
+
+    return zip.toBuffer();
+}
+
+async function installNamedPlugin(
+    pluginsRoot: string,
+    pluginId: string,
+    manifest: Record<string, unknown> = {},
+) {
+    return pluginInstallTestInternals.installPluginArtifact(
+        namedPluginZip(pluginId, manifest),
+        {
+            expectedPluginId: pluginId,
+            pluginsRoot,
+            source: {
+                source: "registry",
+                pluginId,
+                artifactUrl: `https://example.com/${pluginId}.zip`,
+                // The registry entry must list what the artifact requires.
+                requires: ((manifest.requires as string[] | undefined) ?? []).map(
+                    (reference) => ({
+                        capability: reference.split("@")[0],
+                        version: Number(reference.split("@")[1] ?? 1),
+                        optional: false,
+                    }),
+                ),
+            },
+        },
+    );
 }
 
 async function installPlugin(pluginsRoot: string, version: string) {

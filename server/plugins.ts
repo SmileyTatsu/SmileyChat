@@ -24,6 +24,19 @@ import {
 } from "#frontend/lib/plugins/types";
 import { pluginCompatibilityError } from "#frontend/lib/plugins/compatibility";
 import {
+    cascadeDisableSet,
+    describeUnmetRequirement,
+    parseCapabilityDeclarations,
+    resolveRequirements,
+    unmetHardRequirements,
+    type CapabilityNode,
+    type PluginCapabilityProvision,
+    type PluginCapabilityRequirement,
+    type RegistryCapabilityEntry,
+    type RequirementResolution,
+    type RequirementStatus,
+} from "#frontend/lib/plugins/capabilities";
+import {
     getMovedCorePlugin,
     legacyDataFolderCandidates,
     MOVED_CORE_PLUGINS,
@@ -85,7 +98,7 @@ const BLOCKED_PLUGIN_FETCH_RESPONSE_HEADERS = new Set([
 
 type RegistryPluginStatus = "official" | "verified";
 
-type RegistryPlugin = {
+export type RegistryPlugin = {
     id: string;
     name: string;
     description?: string;
@@ -105,10 +118,14 @@ type RegistryPlugin = {
     apiVersion?: number;
     /** Oldest SmileyChat release that can run the listed artifact. */
     minAppVersion?: string;
+    /** Capabilities the listed artifact registers; the Store can show them pre-install. */
+    provides?: PluginCapabilityProvision[];
+    /** Capabilities the listed artifact needs; install can resolve them in advance. */
+    requires?: PluginCapabilityRequirement[];
     artifact: { url: string };
 };
 
-type PluginRegistry = {
+export type PluginRegistry = {
     version: 1;
     plugins: RegistryPlugin[];
 };
@@ -125,6 +142,8 @@ type PluginInstallSource =
           apiVersion?: number;
           /** Registry-declared minimum app version for the listed artifact. */
           minAppVersion?: string;
+          /** Registry-declared capability requirements for the listed artifact. */
+          requires?: PluginCapabilityRequirement[];
       }
     | {
           source: "manual-artifact";
@@ -147,6 +166,12 @@ type InstallArtifactOptions = {
     privileged?: boolean;
     /** Override the grants file for tests. */
     grantsPath?: string;
+    /** Let the installer fetch and enable missing capability providers. */
+    withRequirements?: boolean;
+    /** Test seam: the registry lookup the requirement resolver needs. */
+    loadRegistry?: typeof loadPluginRegistry;
+    /** Test seam: artifact downloads while installing providers. */
+    downloadArtifact?: typeof downloadArtifact;
 };
 
 export type UserPluginRecord = {
@@ -253,6 +278,40 @@ export async function readPluginManifests(
     });
 
     return manifests;
+}
+
+/** `CapabilityNode` for one discovered manifest, compatibility included. */
+function capabilityNodeOf(
+    manifest: PluginManifest,
+    compatibilityError?: string,
+): CapabilityNode {
+    return {
+        id: manifest.id,
+        name: manifest.name,
+        enabled: manifest.enabled !== false,
+        compatibilityError,
+        provides: manifest.provides,
+        requires: manifest.requires,
+    };
+}
+
+/**
+ * Every discovered plugin — bundled core extensions and user folders — as a
+ * capability node, so enable gating, cascade disabling and the server-module
+ * sync all answer the same question about the same set.
+ */
+export async function readPluginCapabilityNodes(
+    pluginsRoot: string = pluginsDir,
+): Promise<CapabilityNode[]> {
+    const coreManifests = await readCorePluginManifests();
+    const records = await readUserPluginRecords(pluginsRoot);
+
+    return [
+        ...coreManifests.map((manifest) => capabilityNodeOf(manifest)),
+        ...records.map(({ manifest, compatibilityError }) =>
+            capabilityNodeOf(manifest, compatibilityError),
+        ),
+    ];
 }
 
 /**
@@ -485,40 +544,423 @@ async function loadPluginRegistry() {
 export type PluginInstallOptions = {
     /** True only when the request cleared the privileged-access gate. */
     privileged?: boolean;
+    /** Install/enable the hard requirements the plugin declares. */
+    withRequirements?: boolean;
 };
+
+/**
+ * Seams the routes never use: tests need the registry and the artifact
+ * download to be observable, and the plugins root to stay in a temp folder.
+ */
+export type PluginInstallDependencies = {
+    downloadArtifact?: typeof downloadArtifact;
+    loadRegistry?: typeof loadPluginRegistry;
+    pluginsRoot?: string;
+    grantsPath?: string;
+};
+
+/** Registry entries as capability nodes, compatibility included. */
+function registryCapabilityNodes(registry: PluginRegistry): RegistryCapabilityEntry[] {
+    return registry.plugins.map((entry) => ({
+        id: entry.id,
+        name: entry.name,
+        provides: entry.provides,
+        requires: entry.requires,
+        status: entry.status,
+        compatibilityError: pluginCompatibilityError(
+            {
+                id: entry.id,
+                name: entry.name,
+                apiVersion: entry.apiVersion,
+                minAppVersion: entry.minAppVersion,
+                provides: entry.provides,
+                requires: entry.requires,
+            },
+            APP_VERSION,
+        ),
+    }));
+}
+
+function registryCapabilityNode(entry: RegistryPlugin): RegistryCapabilityEntry {
+    return registryCapabilityNodes({ version: 1, plugins: [entry] })[0];
+}
+
+function readWithRequirements(body: unknown) {
+    return Boolean(
+        body &&
+        typeof body === "object" &&
+        !Array.isArray(body) &&
+        (body as Record<string, unknown>).withRequirements === true,
+    );
+}
+
+/** One line explaining why an install cannot go ahead as asked. */
+function requirementsSentence(
+    label: string,
+    requirements: readonly PluginCapabilityRequirement[],
+    resolution: RequirementResolution,
+) {
+    const needed = [
+        ...new Set(
+            requirements.map(
+                (requirement) => `${requirement.capability}@${requirement.version}`,
+            ),
+        ),
+    ].join(", ");
+
+    if (resolution.unresolved.length > 0) {
+        const missing = resolution.unresolved
+            .map((requirement) => `${requirement.capability}@${requirement.version}`)
+            .join(", ");
+
+        return `${label} needs ${needed}. No installed or listed plugin provides ${missing}.`;
+    }
+
+    const steps: string[] = [];
+
+    if (resolution.install.length > 0) {
+        steps.push(`install ${resolution.install.join(", ")}`);
+    }
+
+    if (resolution.enable.length > 0) {
+        steps.push(`enable ${resolution.enable.join(", ")}`);
+    }
+
+    return `${label} needs ${needed}. ${steps.join(" and ").replace(/^./, (first) => first.toUpperCase())} first.`;
+}
+
+/** The 409 the Store turns into an "install these too" offer. */
+function requirementsMissingResponse(
+    label: string,
+    requirements: readonly PluginCapabilityRequirement[],
+    resolution: RequirementResolution,
+) {
+    return json(
+        {
+            error: requirementsSentence(label, requirements, resolution),
+            code: "requirements-missing",
+            install: resolution.install,
+            enable: resolution.enable,
+            unresolved: resolution.unresolved.map(
+                ({ capability, version, optional }) => ({
+                    capability,
+                    version,
+                    optional,
+                }),
+            ),
+        },
+        409,
+    );
+}
+
+function registryInstallSource(entry: RegistryPlugin): PluginInstallSource {
+    return {
+        source: "registry",
+        pluginId: entry.id,
+        artifactUrl: entry.artifact.url,
+        repository: entry.repository,
+        permissions: entry.permissions,
+        apiVersion: entry.apiVersion,
+        minAppVersion: entry.minAppVersion,
+        requires: entry.requires,
+    };
+}
+
+/**
+ * Resolves what `target` needs against what is installed and what the registry
+ * lists. `registry` is only read when the caller may act on it (a
+ * `withRequirements` request or a pre-download check); a plain install still
+ * reports exactly which providers it would need.
+ */
+async function planRequirements(
+    target: CapabilityNode,
+    pluginsRoot: string,
+    registry: RegistryCapabilityEntry[],
+): Promise<{
+    unmet: RequirementStatus[];
+    resolution: RequirementResolution;
+}> {
+    const installed = await readPluginCapabilityNodes(pluginsRoot);
+    const unmet = unmetHardRequirements(target, installed);
+    const resolution =
+        unmet.length === 0
+            ? { install: [], enable: [], unresolved: [] }
+            : resolveRequirements(target, installed, registry);
+
+    return { unmet, resolution };
+}
+
+/**
+ * Installs registry plugins one after another, each through the normal
+ * verified-install path (stop, staging, metadata, rename) and with the same
+ * privileged flag the user's request carried.
+ */
+async function installRegistryPlugins(
+    pluginIds: readonly string[],
+    options: {
+        privileged?: boolean;
+        pluginsRoot: string;
+        registry: PluginRegistry;
+        loadRegistry?: typeof loadPluginRegistry;
+        downloadArtifact?: typeof downloadArtifact;
+    },
+): Promise<string[]> {
+    const download = options.downloadArtifact ?? downloadArtifact;
+    const installed: string[] = [];
+
+    for (const pluginId of pluginIds) {
+        const entry = options.registry.plugins.find((plugin) => plugin.id === pluginId);
+
+        if (!entry) {
+            throw new BadRequestError(
+                `Registry entry for required plugin "${pluginId}" disappeared.`,
+            );
+        }
+
+        const source = registryInstallSource(entry);
+        assertInstallSourceCompatibility(source);
+
+        const bytes = await download(source.artifactUrl, {
+            allowedHostnames: getPluginArtifactAllowedHostnames(),
+            label: "Plugin artifact",
+        });
+        const response = await installPluginArtifact(bytes, {
+            expectedPluginId: pluginId,
+            pluginsRoot: options.pluginsRoot,
+            privileged: options.privileged === true,
+            source,
+            ...(options.loadRegistry ? { loadRegistry: options.loadRegistry } : {}),
+            ...(options.downloadArtifact
+                ? { downloadArtifact: options.downloadArtifact }
+                : {}),
+        });
+
+        if (response.status !== 200) {
+            const body = (await response
+                .clone()
+                .json()
+                .catch(() => ({}))) as { error?: unknown };
+            const message =
+                typeof body.error === "string"
+                    ? body.error
+                    : `Could not install required plugin "${pluginId}".`;
+
+            throw new HttpError(response.status === 409 ? 409 : 502, message);
+        }
+
+        installed.push(pluginId);
+    }
+
+    return installed;
+}
+
+async function enablePlugins(
+    pluginIds: readonly string[],
+    pluginsRoot: string,
+): Promise<string[]> {
+    const enabled: string[] = [];
+
+    for (const pluginId of pluginIds) {
+        if (await setPluginEnabledState(pluginId, true, pluginsRoot)) {
+            enabled.push(pluginId);
+        }
+    }
+
+    return enabled;
+}
+
+/**
+ * Switches dependents off when the plugin they need goes away. Disabling is
+ * never refused and nothing is re-enabled automatically later: the user turns
+ * a plugin back on, and the enable gate explains what is still missing.
+ */
+export async function disablePluginsForCascade(
+    pluginIds: readonly string[],
+    options: { pluginsRoot?: string } = {},
+): Promise<string[]> {
+    const pluginsRoot = options.pluginsRoot ?? pluginsDir;
+    const disabled: string[] = [];
+
+    for (const pluginId of pluginIds) {
+        if (await setPluginEnabledState(pluginId, false, pluginsRoot)) {
+            disabled.push(pluginId);
+        }
+    }
+
+    return disabled;
+}
+
+/** Ids that stop being able to run if `pluginId` is disabled or removed. */
+export async function pluginDependents(
+    pluginId: string,
+    pluginsRoot: string = pluginsDir,
+): Promise<string[]> {
+    return cascadeDisableSet(pluginId, await readPluginCapabilityNodes(pluginsRoot));
+}
+
+/** Writes one plugin's enable state the way a normal enable/disable does. */
+async function setPluginEnabledState(
+    pluginId: string,
+    enabled: boolean,
+    pluginsRoot: string,
+): Promise<boolean> {
+    if (CORE_PLUGIN_IDS.has(pluginId)) {
+        const state = await readCorePluginState(pluginId);
+
+        if (state.enabled === enabled) {
+            return false;
+        }
+
+        await writeCorePluginEnabled(pluginId, enabled);
+        return true;
+    }
+
+    const record = await findPluginById(pluginId, pluginsRoot);
+
+    if (!record || record.source !== "user") {
+        return false;
+    }
+
+    const manifest = (await Bun.file(record.manifestPath).json()) as Record<
+        string,
+        unknown
+    >;
+
+    if ((manifest.enabled !== false) === enabled) {
+        return false;
+    }
+
+    await writeJsonAtomic(record.manifestPath, {
+        ...manifest,
+        // Preserve the original manifest state so the Default profile can restore it.
+        defaultEnabled:
+            typeof manifest.defaultEnabled === "boolean"
+                ? manifest.defaultEnabled
+                : manifest.enabled !== false,
+        enabled,
+    });
+
+    return true;
+}
+
+/** Adds what an install pulled in, keeping any summary the installer made. */
+async function addRequirementSummary(
+    response: Response,
+    installedRequirements: string[],
+    enabledRequirements: string[],
+) {
+    if (response.status !== 200) {
+        return response;
+    }
+
+    const body = (await response
+        .clone()
+        .json()
+        .catch(() => null)) as Record<string, unknown> | null;
+
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return response;
+    }
+
+    const merge = (key: string) =>
+        Array.isArray(body[key])
+            ? (body[key] as string[]).filter((id) => typeof id === "string")
+            : [];
+
+    return json({
+        ...body,
+        installedRequirements: [
+            ...merge("installedRequirements"),
+            ...installedRequirements,
+        ],
+        enabledRequirements: [...merge("enabledRequirements"), ...enabledRequirements],
+    });
+}
 
 export async function installVerifiedPlugin(
     body: unknown,
     options: PluginInstallOptions = {},
+    dependencies: PluginInstallDependencies = {},
 ) {
-    const source = await resolveInstallSource(body);
+    const withRequirements =
+        options.withRequirements === true || readWithRequirements(body);
+    const pluginsRoot = dependencies.pluginsRoot ?? pluginsDir;
+    const loadRegistry = dependencies.loadRegistry ?? loadPluginRegistry;
+    const download = dependencies.downloadArtifact ?? downloadArtifact;
+    const source = await resolveInstallSource(body, loadRegistry);
     assertInstallSourceCompatibility(source);
-    const bytes = await downloadArtifact(source.artifactUrl, {
+
+    let installedRequirements: string[] = [];
+    let enabledRequirements: string[] = [];
+
+    if (source.source === "registry") {
+        const registry = await loadRegistry();
+        const entry = registry.plugins.find((plugin) => plugin.id === source.pluginId);
+
+        if (!entry) {
+            throw new BadRequestError("Plugin is not listed in the verified registry.");
+        }
+
+        // The entry describes the artifact before download, so a plugin whose
+        // requirements cannot be met is refused without spending bandwidth.
+        const target = registryCapabilityNode(entry);
+        const { unmet, resolution } = await planRequirements(
+            target,
+            pluginsRoot,
+            registryCapabilityNodes(registry),
+        );
+
+        if (unmet.length > 0) {
+            const requirements = unmet.map((status) => status.requirement);
+
+            if (!withRequirements || resolution.unresolved.length > 0) {
+                return requirementsMissingResponse(entry.name, requirements, resolution);
+            }
+
+            installedRequirements = await installRegistryPlugins(resolution.install, {
+                privileged: options.privileged,
+                pluginsRoot,
+                registry,
+                ...(dependencies.loadRegistry
+                    ? { loadRegistry: dependencies.loadRegistry }
+                    : {}),
+                ...(dependencies.downloadArtifact
+                    ? { downloadArtifact: dependencies.downloadArtifact }
+                    : {}),
+            });
+            enabledRequirements = await enablePlugins(resolution.enable, pluginsRoot);
+        }
+    }
+
+    const bytes = await download(source.artifactUrl, {
         allowedHostnames:
             source.source === "registry"
                 ? getPluginArtifactAllowedHostnames()
                 : undefined,
         label: "Plugin artifact",
     });
-    return installPluginArtifact(bytes, {
+    const response = await installPluginArtifact(bytes, {
         expectedPluginId: source.source === "registry" ? source.pluginId : undefined,
         privileged: options.privileged === true,
+        withRequirements,
         source,
+        ...(dependencies.pluginsRoot ? { pluginsRoot: dependencies.pluginsRoot } : {}),
+        ...(dependencies.grantsPath ? { grantsPath: dependencies.grantsPath } : {}),
+        ...(dependencies.loadRegistry ? { loadRegistry: dependencies.loadRegistry } : {}),
+        ...(dependencies.downloadArtifact
+            ? { downloadArtifact: dependencies.downloadArtifact }
+            : {}),
     });
+
+    return withRequirements
+        ? addRequirementSummary(response, installedRequirements, enabledRequirements)
+        : response;
 }
 
 export async function updateInstalledPlugin(
     pluginId: string,
     options: PluginInstallOptions = {},
-    dependencies: {
-        /**
-         * Test seam: proving that the privileged gate runs before anything is
-         * fetched needs the download to be observable. Routes never pass this.
-         */
-        downloadArtifact?: typeof downloadArtifact;
-        pluginsRoot?: string;
-        grantsPath?: string;
-    } = {},
+    dependencies: PluginInstallDependencies = {},
 ) {
     const safePluginId = safeSegment(pluginId);
 
@@ -544,14 +986,27 @@ export async function updateInstalledPlugin(
         privileged: options.privileged === true,
     });
 
-    const source =
-        metadata.source === "registry"
-            ? await latestRegistryInstallSource(pluginId)
-            : ({
-                  source: "manual-artifact",
-                  artifactUrl: metadata.artifactUrl,
-                  unverified: true,
-              } satisfies PluginInstallSource);
+    const loadRegistry = dependencies.loadRegistry ?? loadPluginRegistry;
+    const withRequirements = options.withRequirements === true;
+    let registry: PluginRegistry | undefined;
+    let source: PluginInstallSource;
+
+    if (metadata.source === "registry") {
+        registry = await loadRegistry();
+        const entry = registry.plugins.find((plugin) => plugin.id === pluginId);
+
+        if (!entry) {
+            throw new BadRequestError("Plugin is not listed in the verified registry.");
+        }
+
+        source = registryInstallSource(entry);
+    } else {
+        source = {
+            source: "manual-artifact",
+            artifactUrl: metadata.artifactUrl,
+            unverified: true,
+        };
+    }
 
     if (source.source === "manual-artifact" && !isUnverifiedPluginsAllowed()) {
         throw new BadRequestError(
@@ -561,6 +1016,46 @@ export async function updateInstalledPlugin(
 
     assertInstallSourceCompatibility(source);
 
+    let installedRequirements: string[] = [];
+    let enabledRequirements: string[] = [];
+
+    // A new version can start needing a provider the old one did not; the
+    // update gets the same check and resolution as a fresh install.
+    if (source.source === "registry" && registry) {
+        const entry = registry.plugins.find((plugin) => plugin.id === source.pluginId);
+
+        if (!entry) {
+            throw new BadRequestError("Plugin is not listed in the verified registry.");
+        }
+
+        const { unmet, resolution } = await planRequirements(
+            registryCapabilityNode(entry),
+            pluginsRoot,
+            registryCapabilityNodes(registry),
+        );
+
+        if (unmet.length > 0) {
+            const requirements = unmet.map((status) => status.requirement);
+
+            if (!withRequirements || resolution.unresolved.length > 0) {
+                return requirementsMissingResponse(entry.name, requirements, resolution);
+            }
+
+            installedRequirements = await installRegistryPlugins(resolution.install, {
+                privileged: options.privileged,
+                pluginsRoot,
+                registry,
+                ...(dependencies.loadRegistry
+                    ? { loadRegistry: dependencies.loadRegistry }
+                    : {}),
+                ...(dependencies.downloadArtifact
+                    ? { downloadArtifact: dependencies.downloadArtifact }
+                    : {}),
+            });
+            enabledRequirements = await enablePlugins(resolution.enable, pluginsRoot);
+        }
+    }
+
     const download = dependencies.downloadArtifact ?? downloadArtifact;
     const bytes = await download(source.artifactUrl, {
         allowedHostnames:
@@ -569,17 +1064,28 @@ export async function updateInstalledPlugin(
                 : undefined,
         label: "Plugin artifact",
     });
-
-    return installPluginArtifact(bytes, {
+    const response = await installPluginArtifact(bytes, {
         expectedPluginId: pluginId,
         privileged: options.privileged === true,
+        withRequirements,
         source,
         ...(dependencies.grantsPath ? { grantsPath: dependencies.grantsPath } : {}),
         ...(dependencies.pluginsRoot ? { pluginsRoot: dependencies.pluginsRoot } : {}),
+        ...(dependencies.loadRegistry ? { loadRegistry: dependencies.loadRegistry } : {}),
+        ...(dependencies.downloadArtifact
+            ? { downloadArtifact: dependencies.downloadArtifact }
+            : {}),
     });
+
+    return withRequirements
+        ? addRequirementSummary(response, installedRequirements, enabledRequirements)
+        : response;
 }
 
-async function resolveInstallSource(body: unknown): Promise<PluginInstallSource> {
+async function resolveInstallSource(
+    body: unknown,
+    loadRegistry: typeof loadPluginRegistry = loadPluginRegistry,
+): Promise<PluginInstallSource> {
     if (!body || typeof body !== "object") {
         throw new BadRequestError("Invalid plugin install request.");
     }
@@ -587,7 +1093,7 @@ async function resolveInstallSource(body: unknown): Promise<PluginInstallSource>
     const request = body as Record<string, unknown>;
 
     if (typeof request.pluginId === "string" && request.pluginId.trim()) {
-        return latestRegistryInstallSource(request.pluginId.trim());
+        return latestRegistryInstallSource(request.pluginId.trim(), loadRegistry);
     }
 
     if (typeof request.artifactUrl === "string" && request.artifactUrl.trim()) {
@@ -606,8 +1112,9 @@ async function resolveInstallSource(body: unknown): Promise<PluginInstallSource>
 
 async function latestRegistryInstallSource(
     pluginId: string,
+    loadRegistry: typeof loadPluginRegistry = loadPluginRegistry,
 ): Promise<PluginInstallSource> {
-    const registry = await loadPluginRegistry();
+    const registry = await loadRegistry();
     const registryPlugin = registry.plugins.find((plugin) => plugin.id === pluginId);
 
     if (!registryPlugin) {
@@ -618,15 +1125,7 @@ async function latestRegistryInstallSource(
         throw new BadRequestError("Registry plugin ID collides with a core extension.");
     }
 
-    return {
-        source: "registry",
-        pluginId: registryPlugin.id,
-        artifactUrl: registryPlugin.artifact.url,
-        repository: registryPlugin.repository,
-        permissions: registryPlugin.permissions,
-        apiVersion: registryPlugin.apiVersion,
-        minAppVersion: registryPlugin.minAppVersion,
-    };
+    return registryInstallSource(registryPlugin);
 }
 
 /**
@@ -712,6 +1211,7 @@ async function installPluginArtifact(bytes: Uint8Array, options: InstallArtifact
         }
 
         assertRegistryPluginPermissions(manifest, options.source);
+        assertRegistryPluginRequirements(manifest, options.source);
 
         // A plugin built for a newer contract would activate against an API it
         // does not know. Refuse before the existing folder is touched.
@@ -733,6 +1233,21 @@ async function installPluginArtifact(bytes: Uint8Array, options: InstallArtifact
         });
 
         await assertInstalledManifestFilesExist(tempRoot, manifest);
+
+        // A manual artifact only reveals what it needs once unpacked. Nothing
+        // on disk has been replaced yet, so answering 409 here is safe; with
+        // `withRequirements` the providers are installed before the target.
+        const requirementInstall = await prepareArtifactRequirements(
+            manifest,
+            pluginsRoot,
+            options,
+        );
+
+        if (requirementInstall && "response" in requirementInstall) {
+            await rm(tempRoot, { recursive: true, force: true });
+            return requirementInstall.response;
+        }
+
         finalRoot = join(pluginsRoot, manifest.id);
 
         // A running server module (or a child it spawned) keeps handles inside
@@ -783,7 +1298,17 @@ async function installPluginArtifact(bytes: Uint8Array, options: InstallArtifact
             });
         }
 
-        return json({ ok: true, plugin, plugins });
+        return json({
+            ok: true,
+            plugin,
+            plugins,
+            ...(requirementInstall
+                ? {
+                      installedRequirements: requirementInstall.installed,
+                      enabledRequirements: requirementInstall.enabled,
+                  }
+                : {}),
+        });
     } catch (error) {
         await rm(tempRoot, { recursive: true, force: true });
         if (backupCreated && finalRoot) {
@@ -860,6 +1385,170 @@ function assertRegistryPluginPermissions(
     );
 }
 
+/**
+ * The registry entry describes what its artifact needs before it is downloaded.
+ * An artifact may not ask for a capability the entry did not list, for another
+ * version, or turn a listed soft requirement into a hard one: that would be the
+ * same bait-and-switch the permission check refuses. `provides` need not match.
+ * An entry without `requires` lists none, so an artifact with a requirement is
+ * refused until the registry entry names it.
+ */
+function assertRegistryPluginRequirements(
+    manifest: PluginManifest,
+    source: PluginInstallSource,
+) {
+    if (source.source !== "registry") {
+        return;
+    }
+
+    // An entry that lists nothing promises nothing: unlike `permissions`, this
+    // field has no legacy entries to stay compatible with.
+    const listed = new Map(
+        (source.requires ?? []).map((requirement) => [
+            requirement.capability,
+            requirement,
+        ]),
+    );
+    const violations: string[] = [];
+
+    for (const requirement of manifest.requires ?? []) {
+        const entry = listed.get(requirement.capability);
+
+        if (!entry) {
+            violations.push(
+                `${requirement.capability}@${requirement.version} (not listed)`,
+            );
+            continue;
+        }
+
+        if (entry.version !== requirement.version) {
+            violations.push(
+                `${requirement.capability}@${requirement.version} (listed as @${entry.version})`,
+            );
+            continue;
+        }
+
+        if (entry.optional === true && requirement.optional === false) {
+            violations.push(
+                `${requirement.capability}@${requirement.version} (listed optional)`,
+            );
+        }
+    }
+
+    if (violations.length === 0) {
+        return;
+    }
+
+    throw new BadRequestError(
+        `Registry entry '${manifest.id}' does not list these capability requirements: ${violations.join(
+            ", ",
+        )}. Update the registry entry or publish an artifact that asks for less.`,
+    );
+}
+
+type ArtifactRequirementResult =
+    | { response: Response }
+    | { installed: string[]; enabled: string[] };
+
+/**
+ * Checks the unpacked manifest's hard requirements against what is installed.
+ * Without `withRequirements` the install is refused with the ids it would need;
+ * with it, the registry plugins are installed (in dependency order) and
+ * installed-but-disabled providers are enabled before the target replaces
+ * anything on disk.
+ */
+async function prepareArtifactRequirements(
+    manifest: PluginManifest,
+    pluginsRoot: string,
+    options: InstallArtifactOptions,
+): Promise<ArtifactRequirementResult | undefined> {
+    if (!manifest.requires || manifest.requires.length === 0) {
+        return undefined;
+    }
+
+    const target: CapabilityNode = {
+        id: manifest.id,
+        name: manifest.name,
+        provides: manifest.provides,
+        requires: manifest.requires,
+    };
+    const installed = await readPluginCapabilityNodes(pluginsRoot);
+    const unmet = unmetHardRequirements(target, installed);
+
+    if (unmet.length === 0) {
+        return undefined;
+    }
+
+    let registry: PluginRegistry | undefined;
+
+    if (options.withRequirements) {
+        try {
+            registry = await (options.loadRegistry ?? loadPluginRegistry)();
+        } catch (error) {
+            // A registry that cannot be read is not a reason to skip the check:
+            // the install simply resolves nothing and reports what is missing.
+            logger.warn(
+                "plugins",
+                "Could not load the plugin registry to resolve requirements",
+                {
+                    error: error instanceof Error ? error.message : String(error),
+                },
+            );
+        }
+    }
+
+    const resolution = resolveRequirements(
+        target,
+        installed,
+        registry ? registryCapabilityNodes(registry) : [],
+    );
+    const requirements = unmet.map((status) => status.requirement);
+
+    if (!options.withRequirements || !registry || resolution.unresolved.length > 0) {
+        return {
+            response: requirementsMissingResponse(
+                manifest.name,
+                requirements,
+                resolution,
+            ),
+        };
+    }
+
+    const installedRequirements = await installRegistryPlugins(resolution.install, {
+        privileged: options.privileged,
+        pluginsRoot,
+        registry,
+        ...(options.loadRegistry ? { loadRegistry: options.loadRegistry } : {}),
+        ...(options.downloadArtifact
+            ? { downloadArtifact: options.downloadArtifact }
+            : {}),
+    });
+    const enabledRequirements = await enablePlugins(resolution.enable, pluginsRoot);
+
+    // Providers may themselves have needed something the registry cannot give;
+    // report it before the target is swapped in.
+    const stillUnmet = unmetHardRequirements(
+        target,
+        await readPluginCapabilityNodes(pluginsRoot),
+    );
+
+    if (stillUnmet.length > 0) {
+        return {
+            response: requirementsMissingResponse(
+                manifest.name,
+                stillUnmet.map((status) => status.requirement),
+                {
+                    install: [],
+                    enable: [],
+                    unresolved: stillUnmet.map((status) => status.requirement),
+                },
+            ),
+        };
+    }
+
+    return { installed: installedRequirements, enabled: enabledRequirements };
+}
+
 function normalizePluginRegistry(value: unknown): PluginRegistry {
     if (!value || typeof value !== "object" || Array.isArray(value)) {
         throw new HttpError(502, "Plugin registry must be an object.");
@@ -921,7 +1610,34 @@ function normalizeRegistryPlugin(value: unknown): RegistryPlugin {
         permissions: normalizeRegistryPermissions(plugin.permissions, id),
         apiVersion: normalizeRegistryApiVersion(plugin.apiVersion, id),
         minAppVersion: normalizeRegistryMinAppVersion(plugin.minAppVersion, id),
+        ...registryCapabilityDeclarations(
+            { provides: plugin.provides, requires: plugin.requires },
+            id,
+        ),
         artifact,
+    };
+}
+
+/**
+ * Registry capability declarations use the same two forms as `plugin.json`.
+ * Malformed values invalidate the entry, like any other bad registry field.
+ */
+function registryCapabilityDeclarations(
+    raw: { provides?: unknown; requires?: unknown },
+    pluginId: string,
+) {
+    const result = parseCapabilityDeclarations(raw);
+
+    if (!result.ok) {
+        throw new HttpError(
+            502,
+            `Registry plugin '${pluginId}' has invalid capability declarations: ${result.error}`,
+        );
+    }
+
+    return {
+        ...(result.provides.length > 0 ? { provides: result.provides } : {}),
+        ...(result.requires.length > 0 ? { requires: result.requires } : {}),
     };
 }
 
@@ -1569,16 +2285,57 @@ function normalizeHttpsArtifactUrl(
     return url.toString();
 }
 
-export async function updatePluginEnabled(pluginId: string, enabled: unknown) {
+export async function updatePluginEnabled(
+    pluginId: string,
+    enabled: unknown,
+    dependencies: { pluginsRoot?: string } = {},
+) {
     if (typeof enabled !== "boolean") {
         return json({ error: "Plugin enabled must be a boolean." }, 400);
     }
 
-    const pluginRecord = await findPluginById(pluginId);
+    const pluginsRoot = dependencies.pluginsRoot ?? pluginsDir;
+    const pluginRecord = await findPluginById(pluginId, pluginsRoot);
 
     if (!pluginRecord) {
         return json({ error: "Plugin not found." }, 404);
     }
+
+    // A hard requirement has to hold before a plugin may run. Disabling is
+    // always allowed — refusing to switch a plugin off is never the safe answer.
+    if (enabled) {
+        const nodes = await readPluginCapabilityNodes(pluginsRoot);
+        const plugin = nodes.find((node) => node.id === pluginId);
+
+        if (plugin) {
+            const unmet = unmetHardRequirements(plugin, nodes);
+
+            if (unmet.length > 0) {
+                return json(
+                    {
+                        error: describeUnmetRequirement(unmet[0]),
+                        code: "requirements-unmet",
+                        unmet: unmet.map(({ requirement, state, providers }) => ({
+                            capability: requirement.capability,
+                            version: requirement.version,
+                            state,
+                            providers,
+                        })),
+                    },
+                    409,
+                );
+            }
+        }
+    }
+
+    // Turning a provider off strands the plugins that need it. They are
+    // disabled with it (and stay that way until the user enables them again).
+    const cascadeDisabled = enabled
+        ? []
+        : await disablePluginsForCascade(
+              cascadeDisableSet(pluginId, await readPluginCapabilityNodes(pluginsRoot)),
+              { pluginsRoot },
+          );
 
     if (pluginRecord.source === "core") {
         const plugin = await writeCorePluginEnabled(pluginId, enabled);
@@ -1594,7 +2351,8 @@ export async function updatePluginEnabled(pluginId: string, enabled: unknown) {
         return json({
             ok: true,
             plugin,
-            plugins: await readPluginManifests(),
+            plugins: await readPluginManifests(pluginsRoot),
+            cascadeDisabled,
         });
     }
 
@@ -1615,7 +2373,8 @@ export async function updatePluginEnabled(pluginId: string, enabled: unknown) {
     return json({
         ok: true,
         plugin: normalizePluginManifest(nextManifest, pluginRecord.folderName),
-        plugins: await readPluginManifests(),
+        plugins: await readPluginManifests(pluginsRoot),
+        cascadeDisabled,
     });
 }
 
@@ -1936,7 +2695,7 @@ export async function proxyPluginFetch(body: unknown) {
     });
 }
 
-async function findPluginById(pluginId: string) {
+async function findPluginById(pluginId: string, pluginsRoot: string = pluginsDir) {
     if (CORE_PLUGIN_IDS.has(pluginId)) {
         const manifest = await readCorePluginManifest(pluginId);
         return {
@@ -1947,13 +2706,13 @@ async function findPluginById(pluginId: string) {
         };
     }
 
-    await mkdir(pluginsDir, { recursive: true });
+    await mkdir(pluginsRoot, { recursive: true });
 
     const glob = new Glob("*/plugin.json");
 
-    for await (const manifestFile of glob.scan(pluginsDir)) {
+    for await (const manifestFile of glob.scan(pluginsRoot)) {
         const folderName = dirname(manifestFile);
-        const manifestPath = join(pluginsDir, manifestFile);
+        const manifestPath = join(pluginsRoot, manifestFile);
         const file = Bun.file(manifestPath);
 
         if (!(await file.exists())) {
@@ -2018,6 +2777,13 @@ function normalizePluginManifest(
         typeof manifest.serverMain === "string" && manifest.serverMain.trim()
             ? normalizeManifestRelativePath(manifest.serverMain.trim())
             : undefined;
+    // Malformed declarations are not dropped here: `compatibilityInput` passes
+    // the raw values through so the plugin reports why it cannot run instead of
+    // silently losing a requirement.
+    const capabilityDeclarations = parseCapabilityDeclarations({
+        provides: manifest.provides,
+        requires: manifest.requires,
+    });
 
     return {
         id,
@@ -2030,6 +2796,12 @@ function normalizePluginManifest(
         icon,
         ...(serverMain ? { serverMain } : {}),
         permissions,
+        ...(capabilityDeclarations.ok && capabilityDeclarations.provides.length > 0
+            ? { provides: capabilityDeclarations.provides }
+            : {}),
+        ...(capabilityDeclarations.ok && capabilityDeclarations.requires.length > 0
+            ? { requires: capabilityDeclarations.requires }
+            : {}),
         apiVersion,
         minAppVersion,
         defaultEnabled:
@@ -2042,8 +2814,9 @@ function normalizePluginManifest(
 }
 
 /**
- * Compatibility is decided from the raw manifest so a malformed `apiVersion`
- * or `minAppVersion` is reported instead of being dropped by normalization.
+ * Compatibility is decided from the raw manifest so a malformed `apiVersion`,
+ * `minAppVersion`, `provides` or `requires` is reported instead of being
+ * dropped by normalization.
  */
 function compatibilityInput(manifest: PluginManifest, rawManifest: unknown) {
     const raw =
@@ -2054,8 +2827,11 @@ function compatibilityInput(manifest: PluginManifest, rawManifest: unknown) {
     return {
         id: manifest.id,
         name: manifest.name,
+        source: manifest.source,
         apiVersion: raw.apiVersion ?? manifest.apiVersion,
         minAppVersion: raw.minAppVersion ?? manifest.minAppVersion,
+        provides: raw.provides,
+        requires: raw.requires,
     };
 }
 

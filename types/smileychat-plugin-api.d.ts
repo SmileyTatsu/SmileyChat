@@ -1174,10 +1174,6 @@ export type ConnectionSettings = {
 	activeProfileId: string;
 	profiles: ConnectionProfile[];
 };
-export type InstructTemplateId = "auto" | "llama3" | "chatml" | "mistral" | "gemma2" | "alpaca" | "deepseek-r1";
-export type ChatMetadataPatch = Partial<Pick<ChatSession, "title" | "defaultTitle" | "mode">> & {
-	metadata?: Partial<ChatMetadata>;
-};
 export type PluginCapabilityProvision = {
 	id: string;
 	version: number;
@@ -1187,6 +1183,10 @@ export type PluginCapabilityRequirement = {
 	version: number;
 	/** `true` makes the requirement soft: the plugin runs without a provider. */
 	optional: boolean;
+};
+export type InstructTemplateId = "auto" | "llama3" | "chatml" | "mistral" | "gemma2" | "alpaca" | "deepseek-r1";
+export type ChatMetadataPatch = Partial<Pick<ChatSession, "title" | "defaultTitle" | "mode">> & {
+	metadata?: Partial<ChatMetadata>;
 };
 /**
  * Contracts for the services plugins share through `api.services`.

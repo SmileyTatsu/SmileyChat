@@ -356,9 +356,13 @@ const createServer = () =>
                         requirePrivilegedAccess(request, context.ip, {
                             feature: "Running programs from plugins",
                         }) === null;
+                    const body = await readOptionalJsonBody(request);
 
                     return withPluginServerSync(() =>
-                        updateInstalledPlugin(request.params.pluginId, { privileged }),
+                        updateInstalledPlugin(request.params.pluginId, {
+                            privileged,
+                            withRequirements: readWithRequirementsFlag(body),
+                        }),
                     );
                 }),
             },
@@ -1531,6 +1535,33 @@ function decodeRouteParam(value: unknown) {
     } catch {
         return value;
     }
+}
+
+/**
+ * Reads a body the route treats as optional. An absent, empty or malformed body
+ * is not an error here: the only field is a hint that defaults to `false`.
+ */
+async function readOptionalJsonBody(request: Request): Promise<unknown> {
+    const text = await request.text().catch(() => "");
+
+    if (!text.trim()) {
+        return undefined;
+    }
+
+    try {
+        return JSON.parse(text);
+    } catch {
+        return undefined;
+    }
+}
+
+function readWithRequirementsFlag(body: unknown) {
+    return Boolean(
+        body &&
+        typeof body === "object" &&
+        !Array.isArray(body) &&
+        (body as { withRequirements?: unknown }).withRequirements === true,
+    );
 }
 
 function apiErrorResponse(error: unknown) {

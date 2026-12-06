@@ -221,6 +221,52 @@ function pluginZip(pluginId: string, version: string) {
 }
 
 describe("plugin server sync", () => {
+    test("a plugin whose hard requirement is unmet does not start its server module", async () => {
+        const root = await tempRoot();
+        const grantsPath = join(root, "settings", "plugin-grants.json");
+        const consumer = await makeServerPlugin(root, uniqueId("needs-capability"));
+        const provider = await makeServerPlugin(root, uniqueId("provides-capability"));
+
+        await grantPermissions(consumer.pluginId, grantsPath);
+        await grantPermissions(provider.pluginId, grantsPath);
+
+        const writeManifests = async (providerCapability: string) => {
+            await writeJson(join(provider.pluginRoot, "plugin.json"), {
+                id: provider.pluginId,
+                name: provider.pluginId,
+                version: "1.0.0",
+                main: "dist/index.js",
+                serverMain: "server.js",
+                permissions: ["server:process"],
+                provides: [providerCapability],
+            });
+            await writeJson(join(consumer.pluginRoot, "plugin.json"), {
+                id: consumer.pluginId,
+                name: consumer.pluginId,
+                version: "1.0.0",
+                main: "dist/index.js",
+                serverMain: "server.js",
+                permissions: ["server:process"],
+                requires: ["acme.gpu@1"],
+            });
+        };
+
+        // The provider exists but does not provide what the consumer needs.
+        await writeManifests("embeddings@1");
+        await syncWith(root, grantsPath);
+
+        expect(await readText(provider.markerPath)).toBe("activated");
+        expect(await exists(consumer.markerPath)).toBe(false);
+        expect(getPluginServerStatus(consumer.pluginId).state).toBe("stopped");
+
+        // Once an enabled plugin provides it, the module starts.
+        await writeManifests("acme.gpu@1");
+        await syncWith(root, grantsPath);
+
+        expect(await readText(consumer.markerPath)).toBe("activated");
+        expect(getPluginServerStatus(consumer.pluginId).state).toBe("running");
+    });
+
     test("a plugin without the grant is never loaded", async () => {
         const root = await tempRoot();
         const grantsPath = join(root, "settings", "plugin-grants.json");

@@ -22,6 +22,12 @@
 import { join } from "node:path";
 
 import { CORE_PLUGIN_IDS } from "#frontend/lib/plugins/core-catalog";
+import {
+    unmetHardRequirements,
+    type CapabilityNode,
+    type PluginCapabilityProvision,
+    type PluginCapabilityRequirement,
+} from "#frontend/lib/plugins/capabilities";
 
 import { logger } from "./logger";
 import { pluginsDir } from "./paths";
@@ -45,6 +51,10 @@ export type PluginServerSyncEntry = {
     permissions?: string[];
     compatibilityError?: string;
     serverMain?: string;
+    /** Capabilities the plugin registers; used to satisfy other plugins. */
+    provides?: PluginCapabilityProvision[];
+    /** Hard requirements block the server module like a missing permission. */
+    requires?: PluginCapabilityRequirement[];
     /** Folder inside the plugins root; defaults to the plugin id. */
     folderName?: string;
     /** Absolute plugin folder; wins over `folderName`. */
@@ -104,6 +114,8 @@ async function runSync(deps: PluginServerSyncDeps) {
                     permissions: manifest.permissions,
                     compatibilityError,
                     serverMain: manifest.serverMain,
+                    provides: manifest.provides,
+                    requires: manifest.requires,
                     folderName,
                     pluginRoot,
                 }),
@@ -127,10 +139,17 @@ async function runSync(deps: PluginServerSyncDeps) {
     }
 
     const desired = new Map<string, StartPluginServerOptions>();
+    const nodes: CapabilityNode[] = entries.map((entry) => ({
+        id: entry.id,
+        enabled: entry.enabled !== false,
+        compatibilityError: entry.compatibilityError,
+        provides: entry.provides,
+        requires: entry.requires,
+    }));
 
     for (const entry of entries) {
         try {
-            const wanted = await desiredServer(entry, pluginsRoot, hasGrant);
+            const wanted = await desiredServer(entry, pluginsRoot, hasGrant, nodes);
 
             if (wanted) {
                 desired.set(entry.id, wanted);
@@ -190,12 +209,32 @@ async function desiredServer(
     entry: PluginServerSyncEntry,
     pluginsRoot: string,
     hasGrant: (pluginId: string, permission: "server:process") => Promise<boolean>,
+    nodes: readonly CapabilityNode[],
 ): Promise<StartPluginServerOptions | undefined> {
     if (!entry.serverMain || CORE_PLUGIN_IDS.has(entry.id)) {
         return undefined;
     }
 
     if (entry.enabled === false || entry.compatibilityError) {
+        return undefined;
+    }
+
+    // A server module that needs a capability starts only when an enabled,
+    // compatible plugin already provides it. The same rule gates enabling the
+    // plugin, so this only catches state that changed without the gate.
+    const unmet = unmetHardRequirements(
+        nodes.find((node) => node.id === entry.id) ?? {
+            id: entry.id,
+            requires: entry.requires,
+        },
+        nodes,
+    );
+
+    if (unmet.length > 0) {
+        logger.info(
+            "plugins",
+            `Plugin ${entry.id} is not starting its server module: ${unmet[0].requirement.capability}@${unmet[0].requirement.version} is not available`,
+        );
         return undefined;
     }
 

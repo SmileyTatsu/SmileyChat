@@ -5,15 +5,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { CORE_PLUGIN_CATALOG } from "#frontend/lib/plugins/core-catalog";
+import type { PluginCapabilityRequirement } from "#frontend/lib/plugins/capabilities";
 import { MOVED_CORE_PLUGINS } from "#frontend/lib/plugins/moved-plugins";
 import { APP_VERSION } from "#frontend/lib/app-version";
 import { PLUGIN_API_VERSION } from "#frontend/lib/plugins/compatibility";
 
 import { writePluginPermissionGrant } from "./plugin-grants";
 import {
+    installVerifiedPlugin,
     pluginInstallTestInternals,
+    readUserPluginRecords,
     servePluginAsset,
     updateInstalledPlugin,
+    updatePluginEnabled,
+    type PluginRegistry,
 } from "./plugins";
 
 const tempRoots: string[] = [];
@@ -657,6 +662,537 @@ test("oversized files are rejected before writing and staging is cleaned", async
     await expect(readdir(join(pluginsRoot, ".installing"))).resolves.toEqual([]);
 });
 
+test("manifests normalize capability declarations in both accepted forms", async () => {
+    const root = await tempRoot();
+
+    await writePluginFolder(root, "embedding-provider", {
+        id: "embedding-provider",
+        name: "Embedding Provider",
+        provides: ["embeddings@1", { id: "acme.sql", version: 2 }],
+    });
+    await writePluginFolder(root, "embedding-user", {
+        id: "embedding-user",
+        name: "Embedding User",
+        requires: [
+            "embeddings@1",
+            { capability: "acme.gpu", version: 3, optional: true },
+        ],
+    });
+
+    const records = await readUserPluginRecords(root);
+    const provider = records.find(
+        (record) => record.manifest.id === "embedding-provider",
+    );
+    const user = records.find((record) => record.manifest.id === "embedding-user");
+
+    expect(provider?.manifest.provides).toEqual([
+        { id: "embeddings", version: 1 },
+        { id: "acme.sql", version: 2 },
+    ]);
+    expect(provider?.manifest.requires).toBeUndefined();
+    expect(user?.manifest.requires).toEqual([
+        { capability: "embeddings", version: 1, optional: false },
+        { capability: "acme.gpu", version: 3, optional: true },
+    ]);
+    expect(user?.manifest.provides).toBeUndefined();
+    expect(provider?.compatibilityError).toBeUndefined();
+    expect(user?.compatibilityError).toBeUndefined();
+});
+
+test("a malformed capability declaration becomes a compatibility error", async () => {
+    const root = await tempRoot();
+
+    await writePluginFolder(root, "bad-capabilities", {
+        id: "bad-capabilities",
+        name: "Bad Capabilities",
+        requires: "embeddings",
+    });
+
+    const [record] = await readUserPluginRecords(root);
+
+    expect(record?.manifest.requires).toBeUndefined();
+    expect(record?.compatibilityError).toContain(
+        "Bad Capabilities declares invalid capabilities",
+    );
+    expect(record?.compatibilityError).toContain('"requires" must be a list');
+});
+
+test("registry entries expose capability declarations and reject malformed ones", () => {
+    const normalize = pluginInstallTestInternals.normalizePluginRegistry;
+    const entry = normalize({
+        version: 1,
+        plugins: [
+            registryEntryWith("embedding-provider", {
+                provides: ["embeddings@1"],
+                requires: [{ capability: "acme.gpu", version: 2, optional: true }],
+            }),
+        ],
+    }).plugins[0];
+
+    expect(entry.provides).toEqual([{ id: "embeddings", version: 1 }]);
+    expect(entry.requires).toEqual([
+        { capability: "acme.gpu", version: 2, optional: true },
+    ]);
+
+    expect(() =>
+        normalize({
+            version: 1,
+            plugins: [
+                registryEntryWith("bad-version", {
+                    requires: [{ capability: "acme.gpu", version: "1" }],
+                }),
+            ],
+        }),
+    ).toThrow("invalid capability declarations");
+    expect(() =>
+        normalize({
+            version: 1,
+            plugins: [registryEntryWith("bad-id", { provides: ["Not a capability"] })],
+        }),
+    ).toThrow("invalid capability declarations");
+});
+
+test("enabling a plugin with an unmet hard requirement is refused with 409", async () => {
+    const root = await tempRoot();
+
+    await writePluginFolder(root, "embedding-provider", {
+        id: "embedding-provider",
+        name: "Embedding Provider",
+        enabled: false,
+        provides: ["embeddings@1"],
+    });
+    await writePluginFolder(root, "embedding-user", {
+        id: "embedding-user",
+        name: "Embedding User",
+        enabled: false,
+        requires: ["embeddings@1"],
+    });
+
+    const refused = await updatePluginEnabled("embedding-user", true, {
+        pluginsRoot: root,
+    });
+
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({
+        error: "Needs embeddings@1. Enable Embedding Provider.",
+        code: "requirements-unmet",
+        unmet: [
+            {
+                capability: "embeddings",
+                version: 1,
+                state: "provider-disabled",
+                providers: [{ id: "embedding-provider", name: "Embedding Provider" }],
+            },
+        ],
+    });
+    expect((await manifestOf(root, "embedding-user")).enabled).toBe(false);
+
+    expect(
+        (await updatePluginEnabled("embedding-provider", true, { pluginsRoot: root }))
+            .status,
+    ).toBe(200);
+
+    const enabled = await updatePluginEnabled("embedding-user", true, {
+        pluginsRoot: root,
+    });
+
+    expect(enabled.status).toBe(200);
+    expect((await enabled.json()).cascadeDisabled).toEqual([]);
+    expect((await manifestOf(root, "embedding-user")).enabled).toBe(true);
+});
+
+test("a soft requirement never blocks enabling", async () => {
+    const root = await tempRoot();
+
+    await writePluginFolder(root, "soft-user", {
+        id: "soft-user",
+        name: "Soft User",
+        requires: [{ capability: "embeddings", version: 1, optional: true }],
+    });
+
+    const response = await updatePluginEnabled("soft-user", true, { pluginsRoot: root });
+
+    expect(response.status).toBe(200);
+    expect((await manifestOf(root, "soft-user")).enabled).toBe(true);
+});
+
+test("disabling a provider also disables the plugins that need it", async () => {
+    const root = await tempRoot();
+
+    await writePluginFolder(root, "base", {
+        id: "base",
+        name: "Base",
+        provides: ["embeddings@1"],
+    });
+    await writePluginFolder(root, "mid", {
+        id: "mid",
+        name: "Mid",
+        requires: ["embeddings@1"],
+        provides: ["acme.mid@1"],
+    });
+    await writePluginFolder(root, "leaf", {
+        id: "leaf",
+        name: "Leaf",
+        requires: ["acme.mid@1"],
+    });
+
+    const response = await updatePluginEnabled("base", false, { pluginsRoot: root });
+    const body = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(body.ok).toBe(true);
+    // Dependents of the dependents go too, and each is really written.
+    expect(body.cascadeDisabled).toEqual(["mid", "leaf"]);
+
+    for (const folder of ["base", "mid", "leaf"]) {
+        expect((await manifestOf(root, folder)).enabled).toBe(false);
+    }
+});
+
+test("installing a registry plugin resolves its capability requirements first", async () => {
+    const root = await tempRoot();
+    const registry = testRegistry([
+        registryEntryWith("embedding-provider", {
+            name: "Embedding Provider",
+            provides: ["embeddings@1"],
+        }),
+        registryEntryWith("embedding-user", {
+            name: "Embedding User",
+            requires: ["embeddings@1"],
+        }),
+    ]);
+    const downloads: string[] = [];
+    const download = async (artifactUrl: string) => {
+        downloads.push(artifactUrl);
+        return pluginZipFor(
+            artifactUrl.includes("embedding-provider")
+                ? "embedding-provider"
+                : "embedding-user",
+        );
+    };
+    const install = (withRequirements?: boolean) =>
+        installVerifiedPlugin(
+            {
+                pluginId: "embedding-user",
+                ...(withRequirements ? { withRequirements } : {}),
+            },
+            {},
+            {
+                downloadArtifact: download,
+                loadRegistry: async () => registry,
+                pluginsRoot: root,
+            },
+        );
+
+    const refused = await install();
+
+    expect(refused.status).toBe(409);
+    // The requirements are checked before the target artifact is fetched.
+    expect(downloads).toEqual([]);
+    expect(await refused.json()).toEqual({
+        error: "Embedding User needs embeddings@1. Install embedding-provider first.",
+        code: "requirements-missing",
+        install: ["embedding-provider"],
+        enable: [],
+        unresolved: [],
+    });
+
+    const response = await install(true);
+    const body = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(body.installedRequirements).toEqual(["embedding-provider"]);
+    expect(body.enabledRequirements).toEqual([]);
+    // Provider first, then the plugin that needs it.
+    expect(downloads).toEqual([
+        "https://example.com/embedding-provider.zip",
+        "https://example.com/embedding-user.zip",
+    ]);
+    expect((await manifestOf(root, "embedding-provider")).id).toBe("embedding-provider");
+    expect((await manifestOf(root, "embedding-user")).id).toBe("embedding-user");
+});
+
+test("an install that enables an installed provider reports it", async () => {
+    const root = await tempRoot();
+
+    await writePluginFolder(root, "embedding-provider", {
+        id: "embedding-provider",
+        name: "Embedding Provider",
+        enabled: false,
+        provides: ["embeddings@1"],
+    });
+
+    const registry = testRegistry([
+        registryEntryWith("embedding-provider", { provides: ["embeddings@1"] }),
+        registryEntryWith("embedding-user", { requires: ["embeddings@1"] }),
+    ]);
+    const downloads: string[] = [];
+    const download = async (artifactUrl: string) => {
+        downloads.push(artifactUrl);
+        return pluginZipFor("embedding-user");
+    };
+
+    const response = await installVerifiedPlugin(
+        { pluginId: "embedding-user", withRequirements: true },
+        {},
+        {
+            downloadArtifact: download,
+            loadRegistry: async () => registry,
+            pluginsRoot: root,
+        },
+    );
+    const body = await response.json();
+
+    expect(body.ok).toBe(true);
+    expect(body.installedRequirements).toEqual([]);
+    expect(body.enabledRequirements).toEqual(["embedding-provider"]);
+    expect((await manifestOf(root, "embedding-provider")).enabled).toBe(true);
+    // Only the target was downloaded.
+    expect(downloads).toEqual(["https://example.com/embedding-user.zip"]);
+});
+
+test("an unresolved requirement refuses the install even when asked to resolve", async () => {
+    const root = await tempRoot();
+    const registry = testRegistry([
+        registryEntryWith("gpu-user", { requires: ["acme.gpu@1"] }),
+    ]);
+    const downloads: string[] = [];
+
+    const response = await installVerifiedPlugin(
+        { pluginId: "gpu-user", withRequirements: true },
+        {},
+        {
+            downloadArtifact: async (artifactUrl: string) => {
+                downloads.push(artifactUrl);
+                return pluginZipFor("gpu-user");
+            },
+            loadRegistry: async () => registry,
+            pluginsRoot: root,
+        },
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+        error: "gpu-user needs acme.gpu@1. No installed or listed plugin provides acme.gpu@1.",
+        code: "requirements-missing",
+        install: [],
+        enable: [],
+        unresolved: [{ capability: "acme.gpu", version: 1, optional: false }],
+    });
+    expect(downloads).toEqual([]);
+    expect(await Bun.file(join(root, "gpu-user")).exists()).toBe(false);
+});
+
+test("updating a plugin resolves the new version's requirements", async () => {
+    const root = await tempRoot();
+    const grantsPath = join(await tempRoot(), "settings", "plugin-grants.json");
+    const v1Registry = testRegistry([
+        registryEntryWith("memory-plugin", {
+            name: "Memory",
+            artifact: { url: "https://example.com/memory-plugin-1.0.0.zip" },
+        }),
+    ]);
+    const v2Registry = testRegistry([
+        registryEntryWith("memory-plugin", {
+            name: "Memory",
+            version: "2.0.0",
+            artifact: { url: "https://example.com/memory-plugin-2.0.0.zip" },
+            requires: ["embeddings@1"],
+        }),
+        registryEntryWith("embedding-provider", {
+            name: "Embedding Provider",
+            provides: ["embeddings@1"],
+        }),
+    ]);
+    const downloads: string[] = [];
+    const download = async (artifactUrl: string) => {
+        downloads.push(artifactUrl);
+
+        if (artifactUrl.includes("embedding-provider")) {
+            return pluginZipFor("embedding-provider");
+        }
+
+        return pluginZipFor("memory-plugin", {
+            version: artifactUrl.includes("2.0.0") ? "2.0.0" : "1.0.0",
+        });
+    };
+
+    await installVerifiedPlugin(
+        { pluginId: "memory-plugin" },
+        {},
+        {
+            downloadArtifact: download,
+            grantsPath,
+            loadRegistry: async () => v1Registry,
+            pluginsRoot: root,
+        },
+    );
+    downloads.length = 0;
+
+    const refused = await updateInstalledPlugin(
+        "memory-plugin",
+        {},
+        {
+            downloadArtifact: download,
+            grantsPath,
+            loadRegistry: async () => v2Registry,
+            pluginsRoot: root,
+        },
+    );
+
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({
+        code: "requirements-missing",
+        install: ["embedding-provider"],
+    });
+    expect(downloads).toEqual([]);
+    expect((await manifestOf(root, "memory-plugin")).version).toBe("1.0.0");
+
+    const response = await updateInstalledPlugin(
+        "memory-plugin",
+        { withRequirements: true },
+        {
+            downloadArtifact: download,
+            grantsPath,
+            loadRegistry: async () => v2Registry,
+            pluginsRoot: root,
+        },
+    );
+    const body = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(body.installedRequirements).toEqual(["embedding-provider"]);
+    expect(downloads).toEqual([
+        "https://example.com/embedding-provider.zip",
+        "https://example.com/memory-plugin-2.0.0.zip",
+    ]);
+    expect((await manifestOf(root, "memory-plugin")).version).toBe("2.0.0");
+});
+
+test("registry artifacts cannot require more capabilities than the entry lists", async () => {
+    const pluginsRoot = await tempRoot();
+    const install = (
+        manifestRequires: unknown,
+        entryRequires: PluginCapabilityRequirement[],
+    ) =>
+        pluginInstallTestInternals.installPluginArtifact(
+            pluginZipFor("example-plugin", {
+                manifest: { requires: manifestRequires },
+            }),
+            {
+                expectedPluginId: "example-plugin",
+                pluginsRoot,
+                source: {
+                    source: "registry",
+                    pluginId: "example-plugin",
+                    artifactUrl: "https://example.com/example-plugin.zip",
+                    requires: entryRequires,
+                },
+            },
+        );
+
+    // A hard requirement where the entry listed a soft one is an escalation.
+    await expect(
+        install(
+            ["embeddings@1"],
+            [{ capability: "embeddings", version: 1, optional: true }],
+        ),
+    ).rejects.toThrow(
+        "does not list these capability requirements: embeddings@1 (listed optional)",
+    );
+
+    await expect(
+        install(
+            ["acme.gpu@1"],
+            [{ capability: "embeddings", version: 1, optional: true }],
+        ),
+    ).rejects.toThrow("acme.gpu@1 (not listed)");
+
+    await expect(
+        install(
+            ["acme.gpu@2"],
+            [{ capability: "acme.gpu", version: 1, optional: false }],
+        ),
+    ).rejects.toThrow("acme.gpu@2 (listed as @1)");
+
+    expect(await Bun.file(join(pluginsRoot, "example-plugin")).exists()).toBe(false);
+
+    // A soft requirement the entry listed is accepted and installs cleanly.
+    const response = await install(
+        [{ capability: "embeddings", version: 1, optional: true }],
+        [{ capability: "embeddings", version: 1, optional: true }],
+    );
+
+    expect(response.status).toBe(200);
+});
+
+test("a manual artifact reports requirements after staging and replaces nothing", async () => {
+    const pluginsRoot = await tempRoot();
+    Bun.env.SMILEYCHAT_ALLOW_UNVERIFIED_PLUGINS = "true";
+
+    const response = await pluginInstallTestInternals.installPluginArtifact(
+        pluginZipFor("example-plugin", {
+            manifest: { requires: ["embeddings@1"] },
+        }),
+        {
+            pluginsRoot,
+            source: {
+                source: "manual-artifact",
+                artifactUrl: "https://example.com/example-plugin.zip",
+                unverified: true,
+            },
+        },
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+        code: "requirements-missing",
+        install: [],
+        enable: [],
+        unresolved: [{ capability: "embeddings", version: 1, optional: false }],
+    });
+    expect(await Bun.file(join(pluginsRoot, "example-plugin")).exists()).toBe(false);
+    await expect(readdir(join(pluginsRoot, ".installing"))).resolves.toEqual([]);
+});
+
+test("a manual artifact can pull its requirements from the registry", async () => {
+    const pluginsRoot = await tempRoot();
+    Bun.env.SMILEYCHAT_ALLOW_UNVERIFIED_PLUGINS = "true";
+    const registry = testRegistry([
+        registryEntryWith("embedding-provider", { provides: ["embeddings@1"] }),
+    ]);
+    const downloads: string[] = [];
+
+    const response = await installVerifiedPlugin(
+        {
+            artifactUrl: "https://example.com/manual-plugin.zip",
+            withRequirements: true,
+        },
+        {},
+        {
+            downloadArtifact: async (artifactUrl: string) => {
+                downloads.push(artifactUrl);
+                return artifactUrl.includes("embedding-provider")
+                    ? pluginZipFor("embedding-provider", {
+                          manifest: { provides: ["embeddings@1"] },
+                      })
+                    : pluginZipFor("example-plugin", {
+                          manifest: { requires: ["embeddings@1"] },
+                      });
+            },
+            loadRegistry: async () => registry,
+            pluginsRoot,
+        },
+    );
+    const body = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(body.installedRequirements).toEqual(["embedding-provider"]);
+    expect((await manifestOf(pluginsRoot, "example-plugin")).id).toBe("example-plugin");
+});
+
 function registryEntry(patch: Record<string, unknown> = {}) {
     return {
         id: "example-plugin",
@@ -667,6 +1203,76 @@ function registryEntry(patch: Record<string, unknown> = {}) {
         artifact: { url: "https://example.com/example-plugin.zip" },
         ...patch,
     };
+}
+
+function registryEntryWith(
+    pluginId: string,
+    patch: Record<string, unknown> = {},
+): Record<string, unknown> {
+    return {
+        id: pluginId,
+        name: pluginId,
+        version: "1.0.0",
+        category: "tools",
+        status: "verified",
+        artifact: { url: `https://example.com/${pluginId}.zip` },
+        ...patch,
+    };
+}
+
+/** The registry loader hands out normalized entries, so the fixture does too. */
+function testRegistry(plugins: Array<Record<string, unknown>>): PluginRegistry {
+    return pluginInstallTestInternals.normalizePluginRegistry({
+        version: 1,
+        plugins,
+    });
+}
+
+async function writePluginFolder(
+    root: string,
+    folderName: string,
+    manifest: Record<string, unknown>,
+) {
+    await Bun.write(
+        join(root, folderName, "plugin.json"),
+        JSON.stringify({
+            version: "1.0.0",
+            main: "dist/index.js",
+            category: "tools",
+            ...manifest,
+        }),
+    );
+}
+
+async function manifestOf(root: string, folderName: string) {
+    return (await Bun.file(join(root, folderName, "plugin.json")).json()) as Record<
+        string,
+        unknown
+    >;
+}
+
+function pluginZipFor(
+    pluginId: string,
+    options: { version?: string; manifest?: Record<string, unknown> } = {},
+) {
+    const zip = new AdmZip();
+
+    zip.addFile(
+        "plugin.json",
+        Buffer.from(
+            JSON.stringify({
+                id: pluginId,
+                name: pluginId,
+                version: options.version ?? "1.0.0",
+                main: "dist/index.js",
+                category: "tools",
+                ...(options.manifest ?? {}),
+            }),
+        ),
+    );
+    zip.addFile("dist/index.js", Buffer.from("export function activate() {}"));
+
+    return zip.toBuffer();
 }
 
 function baseManifest(patch: Record<string, unknown> = {}) {
