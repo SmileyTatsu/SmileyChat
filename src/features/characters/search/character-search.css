@@ -87,6 +87,12 @@
         box-shadow 0.15s ease;
 }
 
+/* The wrap draws its own clear button; hide the browser's second one. */
+.character-search-input::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    appearance: none;
+}
+
 .character-search-input:focus {
     border-color: #5865f2;
     box-shadow: 0 0 0 2px rgba(88, 101, 242, 0.2);

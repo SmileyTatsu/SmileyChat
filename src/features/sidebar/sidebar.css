@@ -487,6 +487,12 @@
     outline: none;
 }
 
+/* The bar has its own clear button; hide the browser's second one. */
+.sidebar-filter-bar input::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    appearance: none;
+}
+
 .sidebar-filter-bar input::placeholder {
     color: #747c8e;
 }
