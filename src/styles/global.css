@@ -3,6 +3,15 @@
 
 :root {
     color-scheme: dark;
+
+    /*
+     * Stacking layer for a confirmation. It is always the topmost surface: a
+     * plugin asks for one with `api.ui.confirm` from inside the Options modal
+     * (z-index 10000) and from its own modal frame (z-index 1000), and the
+     * dialog is rendered as a sibling of both rather than inside them.
+     */
+    --layer-confirm: 10100;
+
     font-family:
         Inter,
         ui-sans-serif,
